@@ -34,6 +34,7 @@ import { promisify } from 'node:util'
 export const inject = ['webServer', 'tools']
 
 const ROUTE = '/projects-api'
+const PROJECT_ID_PATTERN = /^p-[0-9a-f]{8}$/
 const BODY_LIMIT = 2 * 1024 * 1024
 /**
  * The write-route fence. A browser can fire a cross-site "simple" request at a
@@ -149,7 +150,7 @@ const MAX_CONCURRENCY = 8
  * branch `task/<taskId>`, so two workers of the same project cannot overwrite
  * each other's files. The worktree is retained after the worker settles (the
  * human reviews and merges it), and removed when the task is deleted or the
- * project is archived.
+ * project is archived or permanently deleted.
  *
  * `.worktrees/` must already be ignored by the repository: creating it in a
  * repository that does not ignore it would leave an untracked directory in
@@ -234,7 +235,7 @@ const SESSION_DELETE_SPELLINGS = ['1', 'true', 'delete', 'remove', 'yes']
 const COORDINATOR_SECTION_ORDER = 700
 /** Stable name of the coordinator section; a duplicate registration throws. */
 const COORDINATOR_SECTION_NAME = 'projects:coordinator'
-/** Live dispatch controllers, so unloading the plugin stops its workers. */
+/** Live dispatch controls, so unloading cancels pending hand-offs. */
 const controllers = new Map()
 /**
  * Projects whose memory is being compacted right now. Compaction is
@@ -320,9 +321,32 @@ function intIn(value, min, max, fallback) {
   return Math.min(Math.max(Math.round(number), min), max)
 }
 
+/** Run an async mapper over `items` with a fixed number of workers, keeping input order. */
+async function mapWithConcurrency(items, limit, mapper) {
+  const results = new Array(items.length)
+  let next = 0
+  async function worker() {
+    while (next < items.length) {
+      const index = next
+      next += 1
+      results[index] = await mapper(items[index], index)
+    }
+  }
+  const workers = []
+  for (let count = 0; count < Math.min(limit, items.length); count += 1) workers.push(worker())
+  await Promise.all(workers)
+  return results
+}
+
 function httpError(status, message) {
   const error = new Error(message)
   error.status = status
+  return error
+}
+
+function httpErrorWithDetails(status, message, details) {
+  const error = httpError(status, message)
+  error.details = details
   return error
 }
 
@@ -393,29 +417,83 @@ async function isDirectory(path) {
  * mode onto the target, so project data (briefs, outputs, memory) is not
  * readable by other local users.
  */
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const RENAME_RETRIES = 3
+
 async function writeFileAtomic(file, contents) {
   const temporary = `${file}.${randomBytes(4).toString('hex')}.tmp`
-  const handle = await open(temporary, 'w', 0o600)
+  let renamed = false
   try {
-    await handle.writeFile(contents, 'utf8')
-    await handle.sync()
+    const handle = await open(temporary, 'w', 0o600)
+    try {
+      await handle.writeFile(contents, 'utf8')
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        await rename(temporary, file)
+        renamed = true
+        break
+      } catch (error) {
+        if (error?.code === 'EXDEV') {
+          // The sibling lives in the target's own directory, so EXDEV means that
+          // directory itself was replaced by a mount point (or a bind mount). A
+          // rename cannot cross filesystems; fall back to a plain in-place write
+          // rather than losing the save. This path gives up the fsync guarantee, so
+          // it narrows the target's mode explicitly: `writeFile`'s `mode` only applies
+          // to a fresh inode, and the target usually exists here.
+          await rm(temporary, { force: true })
+          await writeFile(file, contents, { encoding: 'utf8', mode: 0o600 })
+          await chmod(file, 0o600)
+          return
+        }
+        // Windows can briefly refuse to replace a file that a reader or an
+        // indexer has open. Retry a few times with backoff before giving up;
+        // POSIX renames only fail this way for a real permission or busy error.
+        if (!RENAME_RETRY_CODES.has(error?.code) || attempt >= RENAME_RETRIES) throw error
+        await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)))
+      }
+    }
+    // Persist the directory entry that the rename changed. This is best-effort:
+    // Windows cannot open directories as handles, and the data is already
+    // published here, so a failure must not make the caller retry the write.
+    let directory
+    try {
+      directory = await open(dirname(file), 'r')
+      await directory.sync()
+    } catch {
+      // The next rename (or a crash-safe filesystem journal) covers this.
+    } finally {
+      if (directory) await directory.close().catch(() => {})
+    }
   } finally {
-    await handle.close()
+    // Never leave a temporary sibling behind, whether the rename failed with
+    // EXDEV, a permission error, or the target disappeared mid-write.
+    if (!renamed) await rm(temporary, { force: true }).catch(() => {})
   }
-  try {
-    await rename(temporary, file)
-  } catch (error) {
-    if (error?.code !== 'EXDEV') throw error
-    // The sibling lives in the target's own directory, so EXDEV means that
-    // directory itself was replaced by a mount point (or a bind mount). A
-    // rename cannot cross filesystems; fall back to a plain in-place write
-    // rather than losing the save. This path gives up the fsync guarantee, so
-    // it narrows the target's mode explicitly: `writeFile`'s `mode` only applies
-    // to a fresh inode, and the target usually exists here.
-    await rm(temporary, { force: true })
-    await writeFile(file, contents, { encoding: 'utf8', mode: 0o600 })
-    await chmod(file, 0o600)
-  }
+}
+
+/**
+ * One promise chain per project for read-modify-write updates of project.json
+ * and for the shared-memory directory beside it. Every writer in this module
+ * runs in one DSH host process, so an in-process queue is enough; it does not
+ * coordinate a second process editing the same `$DSH_HOME`. The map entry is
+ * removed when the last waiter settles, and a failed run cannot poison the
+ * chain for the next waiter.
+ */
+const projectWriteLocks = new Map()
+
+function withProjectLock(projectId, run) {
+  const key = String(projectId)
+  const previous = projectWriteLocks.get(key) ?? Promise.resolve()
+  const result = previous.then(run, run)
+  const tail = result.then(() => {}, () => {})
+  projectWriteLocks.set(key, tail)
+  return result.finally(() => {
+    if (projectWriteLocks.get(key) === tail) projectWriteLocks.delete(key)
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -511,6 +589,12 @@ function normalizeTask(raw) {
 }
 
 function normalizeProject(raw) {
+  // Never truncate silently: a project that somehow grew past the ceiling is
+  // reported as unreadable instead of having its newest tasks dropped by the
+  // next read-modify-write. The task ceiling is enforced on addTask.
+  if (Array.isArray(raw.tasks) && raw.tasks.length > MAX_TASKS) {
+    throw httpError(500, 'project_too_many_tasks')
+  }
   return {
     version: 1,
     id: typeof raw.id === 'string' && raw.id ? raw.id : newId('p'),
@@ -552,12 +636,12 @@ function normalizeProject(raw) {
     // on the next read.
     createdAt: Number(raw.createdAt) || Date.now(),
     updatedAt: Number(raw.updatedAt) || Date.now(),
-    tasks: Array.isArray(raw.tasks) ? raw.tasks.slice(0, MAX_TASKS).map(normalizeTask) : [],
+    tasks: Array.isArray(raw.tasks) ? raw.tasks.map(normalizeTask) : [],
   }
 }
 
 async function readProject(id) {
-  if (!/^p-[0-9a-f]{8}$/.test(String(id))) throw httpError(404, 'project_not_found')
+  if (!PROJECT_ID_PATTERN.test(String(id))) throw httpError(404, 'project_not_found')
   let raw
   try {
     raw = await readFile(projectFile(id), 'utf8')
@@ -566,7 +650,10 @@ async function readProject(id) {
   }
   try {
     return normalizeProject(JSON.parse(raw))
-  } catch {
+  } catch (error) {
+    // A controlled storage error (for example an over-limit project) keeps its
+    // own code; malformed JSON is the generic unreadable case.
+    if (error?.status) throw error
     throw httpError(500, 'project_unreadable')
   }
 }
@@ -574,7 +661,11 @@ async function readProject(id) {
 async function writeProject(project) {
   await mkdir(projectDir(project.id), { recursive: true })
   await writeFileAtomic(projectFile(project.id), `${JSON.stringify(project, null, 2)}\n`)
+  // A write is authoritative: the next listing must not merge this change with
+  // a cached pre-write snapshot, even when the filesystem clock is coarse.
+  projectListCache.delete(projectFile(project.id))
   rememberCoordinator(project)
+  rememberChildSessions(project)
 }
 
 /**
@@ -593,6 +684,58 @@ async function writeProject(project) {
  */
 const coordinatorSessions = new Map()
 
+/**
+ * Parsed project.json snapshots for the board listing. Paths are absolute and
+ * every hit is checked against file metadata, so a replaced file (including an
+ * external edit) is re-read; a write through this module also invalidates its
+ * own entry explicitly. Callers receive a clone and cannot mutate the cache.
+ */
+const projectListCache = new Map()
+const PROJECT_READ_CONCURRENCY = 8
+
+/** Session ownership indexes: task.childSessionId -> projects, and the reverse. */
+const childSessionProjects = new Map()
+const projectChildSessions = new Map()
+
+function childSessionKey(sessionId) {
+  // The index is process memory, not persisted state: scope it like the board paths.
+  return `${dshHome()}\0${sessionId}`
+}
+
+/** Drop one project's reverse child-session index without touching other boards. */
+function forgetChildSessionProject(projectId) {
+  const projectKey = childSessionKey(projectId)
+  const previous = projectChildSessions.get(projectKey)
+  if (!previous) return
+  for (const sessionKey of previous) {
+    const owners = childSessionProjects.get(sessionKey)
+    if (!owners) continue
+    owners.delete(projectId)
+    if (owners.size === 0) childSessionProjects.delete(sessionKey)
+  }
+  projectChildSessions.delete(projectKey)
+}
+
+function rememberChildSessions(project) {
+  const projectKey = childSessionKey(project.id)
+  forgetChildSessionProject(project.id)
+  const current = new Set()
+  for (const task of Array.isArray(project.tasks) ? project.tasks : []) {
+    const childId = task && task.childSessionId
+    if (typeof childId !== 'string' || !childId) continue
+    const sessionKey = childSessionKey(childId)
+    current.add(sessionKey)
+    let owners = childSessionProjects.get(sessionKey)
+    if (!owners) {
+      owners = new Set()
+      childSessionProjects.set(sessionKey, owners)
+    }
+    owners.add(project.id)
+  }
+  if (current.size === 0) projectChildSessions.delete(projectKey)
+  else projectChildSessions.set(projectKey, current)
+}
+
 function rememberCoordinator(project) {
   for (const [sessionId, remembered] of coordinatorSessions) {
     if (remembered.id === project.id) coordinatorSessions.delete(sessionId)
@@ -604,6 +747,15 @@ function rememberCoordinator(project) {
     name: project.name,
     autonomy: project.autonomy,
   })
+}
+
+/** Drop every in-memory trace of a project whose directory has been claimed for deletion. */
+function forgetProjectIndexes(projectId) {
+  projectListCache.delete(projectFile(projectId))
+  for (const [sessionId, remembered] of coordinatorSessions) {
+    if (remembered.id === projectId) coordinatorSessions.delete(sessionId)
+  }
+  forgetChildSessionProject(projectId)
 }
 
 /**
@@ -623,31 +775,88 @@ function primeCoordinatorIndex() {
   }
   for (const entry of entries) {
     if (!entry.isDirectory()) continue
+    // A project being deleted is first renamed to a hidden sibling. It no
+    // longer matches a real project id, so it must not be primed back in.
+    if (!PROJECT_ID_PATTERN.test(entry.name)) continue
     try {
-      rememberCoordinator(normalizeProject(JSON.parse(readFileSync(projectFile(entry.name), 'utf8'))))
+      const project = normalizeProject(JSON.parse(readFileSync(projectFile(entry.name), 'utf8')))
+      rememberCoordinator(project)
+      rememberChildSessions(project)
     } catch {
       // A half-written or foreign directory must not break prompt assembly.
     }
   }
 }
 
+async function readProjectForList(id) {
+  const file = projectFile(id)
+  let before
+  try {
+    before = await stat(file)
+  } catch {
+    projectListCache.delete(file)
+    throw httpError(404, 'project_not_found')
+  }
+  const cached = projectListCache.get(file)
+  if (cached
+    && cached.mtimeMs === before.mtimeMs
+    && cached.ctimeMs === before.ctimeMs
+    && cached.size === before.size
+    && cached.ino === before.ino) {
+    return structuredClone(cached.project)
+  }
+  try {
+    const project = await readProject(id)
+    projectListCache.set(file, {
+      mtimeMs: before.mtimeMs,
+      ctimeMs: before.ctimeMs,
+      size: before.size,
+      ino: before.ino,
+      project: structuredClone(project),
+    })
+    rememberChildSessions(project)
+    return project
+  } catch (error) {
+    projectListCache.delete(file)
+    throw error
+  }
+}
+
 async function listProjects() {
+  const root = rootDir()
   let entries
   try {
-    entries = await readdir(rootDir(), { withFileTypes: true })
+    entries = await readdir(root, { withFileTypes: true })
   } catch {
+    for (const file of projectListCache.keys()) {
+      if (dirname(file) === root) projectListCache.delete(file)
+    }
     return []
   }
-  const projects = []
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue
+  const ids = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+  const loaded = await mapWithConcurrency(ids, PROJECT_READ_CONCURRENCY, async (id) => {
     try {
-      projects.push(await readProject(entry.name))
+      return await readProjectForList(id)
     } catch {
-      // A half-written or foreign directory must not break the board.
+      // A half-written, foreign, or over-limit board must not break the list.
+      return null
     }
+  })
+  const listed = new Set(ids.map((id) => projectFile(id)))
+  for (const file of projectListCache.keys()) {
+    if (dirname(file) === root && !listed.has(file)) projectListCache.delete(file)
   }
+  const projects = loaded.filter(Boolean)
   projects.sort((left, right) => right.updatedAt - left.updatedAt)
+  // A listing can overlap a deletion that already committed. Its stale read
+  // must not leave a deleted project's workers in the settlement index.
+  const liveIds = new Set(projects.map((project) => project.id))
+  const homePrefix = childSessionKey('')
+  for (const projectKey of [...projectChildSessions.keys()]) {
+    if (!projectKey.startsWith(homePrefix)) continue
+    const projectId = projectKey.slice(homePrefix.length)
+    if (!liveIds.has(projectId)) forgetChildSessionProject(projectId)
+  }
   return projects
 }
 
@@ -855,7 +1064,9 @@ function isStaleMemoryFile(file) {
 
 /** Split frontmatter from the body. Returns null when the file has none. */
 function readMemoryFrontmatter(raw) {
-  const source = String(raw ?? '')
+  // Hand-edited files may use CRLF (Windows editors). Frontmatter delimiters
+  // and fields are line based, so normalize newlines before parsing.
+  const source = String(raw ?? '').replace(/\r\n?/g, '\n')
   if (!source.startsWith('---\n')) return null
   const end = source.indexOf('\n---', 4)
   if (end === -1) return null
@@ -882,7 +1093,7 @@ function readMemoryFrontmatter(raw) {
  * file is never invisible.
  */
 function parseMemoryFile(raw, fallback = {}) {
-  const source = String(raw ?? '')
+  const source = String(raw ?? '').replace(/\r\n?/g, '\n')
   const fileName = String(fallback.name ?? '')
   // A hand-written file has no frontmatter to delimit the body, so its body is
   // the whole file minus the trailing newlines (the same shape a serialized file
@@ -1262,8 +1473,13 @@ async function ensureMemoryMigrated(id) {
   return true
 }
 
-/** The live memory files, migrating a legacy `memory.md` first. */
-async function readMemoryFiles(id) {
+/**
+ * The live memory files, migrating a legacy `memory.md` first. Reads and the
+ * self-healing index write take the project's lock unless the caller already
+ * holds it (`locked: true`), so a read never observes a half-applied mutation.
+ */
+async function readMemoryFiles(id, { locked = false } = {}) {
+  if (!locked) return withProjectLock(id, () => readMemoryFiles(id, { locked: true }))
   await ensureMemoryMigrated(id)
   const files = await listMemoryFiles(id)
   // Self-healing: the index is generated, so a deleted MEMORY.md comes back on
@@ -1325,7 +1541,8 @@ async function readMemoryIndexFile(id) {
  * is not specific to append — a replace and an append to one file interleave the
  * same way — so every mutation of one file (append, replace, delete) takes that
  * file's lock. The key carries the project id, so two projects never queue
- * behind each other, and different files of the same project run in parallel.
+ * behind each other. Different files may read in parallel, but their writes
+ * share the project lock while each publishes its file and index.
  *
  * Scope: this is an in-process lock. It serializes every write that reaches this
  * module instance — the `projects_memory` tool and the `/projects-api` routes,
@@ -1335,14 +1552,12 @@ async function readMemoryIndexFile(id) {
  * no portable `flock`, and `writeFileAtomic` only guarantees that a single write
  * is not torn. Cross-process writers keep the old last-writer-wins behavior.
  *
- * Known boundaries. Compaction is not serialized against these locks: it moves
- * whole files, so a file archived while an append is in flight keeps the
- * appended text in `memory/archive/` (still readable by name) or is recreated
- * live — no text is lost, only its placement is racy. And the generated
- * `MEMORY.md` is still rewritten from each writer's own snapshot, so two
- * concurrent writers to *different* files can leave it missing an entry until
- * the next mutation; the tool's index reads the directory, so it is always
- * complete.
+ * A per-topic lock is always taken before the project lock (see
+ * `withProjectLock`). The project lock serializes the topic-file write with the
+ * `MEMORY.md` snapshot and with compaction, so concurrent writers to different
+ * files cannot overwrite each other's index entries and an append cannot race
+ * a file being archived. The file lock still keeps per-topic read-modify-write
+ * atomic without blocking unrelated topics while they wait.
  *
  * The queue is a promise chain. Each run waits for the previous run to settle,
  * then runs; the map entry is removed when the last waiter finishes, so an idle
@@ -1386,13 +1601,19 @@ function memoryWriteLockCount() {
 /** Write one topic file (create or replace) and regenerate the index. */
 async function writeMemoryFile(id, input, knownFiles) {
   return withMemoryWriteLock(memoryWriteKey(id, input.name), () =>
-    writeMemoryFileUnlocked(id, input, knownFiles),
+    withProjectLock(id, async () => {
+      // A write that was waiting behind a project deletion must fail instead of
+      // recreating the deleted project's memory directory from scratch.
+      await readProject(id)
+      const files = knownFiles || (await readMemoryFiles(id, { locked: true }))
+      return writeMemoryFileUnlocked(id, input, files)
+    }),
   )
 }
 
-/** The write itself. Callers must already hold the file's lock. */
+/** The write itself. Callers must already hold the file and project locks. */
 async function writeMemoryFileUnlocked(id, input, knownFiles) {
-  const files = knownFiles || (await readMemoryFiles(id))
+  const files = knownFiles || (await readMemoryFiles(id, { locked: true }))
   const existing = files.find((file) => file.name === input.name)
   const raw = String(input.text ?? '')
   const truncated = raw.length > MAX_MEMORY
@@ -1421,29 +1642,36 @@ async function writeMemoryFileUnlocked(id, input, knownFiles) {
 
 /** Append text to one topic file, creating it when it does not exist yet. */
 async function appendMemoryFile(id, input) {
-  // The whole read-modify-write runs under the file's lock: two workers
-  // appending to one topic must not both read the pre-append body.
-  return withMemoryWriteLock(memoryWriteKey(id, input.name), async () => {
-    const files = await readMemoryFiles(id)
-    const existing = files.find((file) => file.name === input.name)
-    const addition = String(input.text ?? '').trim()
-    const body = existing && existing.body ? `${existing.body}\n\n${addition}` : addition
-    // Already holding the lock: the unlocked write, never the wrapper.
-    return writeMemoryFileUnlocked(id, { ...input, text: body }, files)
-  })
+  // The whole read-modify-write runs under the file lock (two workers appending
+  // to one topic must not both read the pre-append body), then the project lock
+  // (the index snapshot must include every concurrently written topic).
+  return withMemoryWriteLock(memoryWriteKey(id, input.name), () =>
+    withProjectLock(id, async () => {
+      await readProject(id)
+      const files = await readMemoryFiles(id, { locked: true })
+      const existing = files.find((file) => file.name === input.name)
+      const addition = String(input.text ?? '').trim()
+      const body = existing && existing.body ? `${existing.body}\n\n${addition}` : addition
+      // Already holding both locks: the unlocked write, never the wrapper.
+      return writeMemoryFileUnlocked(id, { ...input, text: body }, files)
+    }),
+  )
 }
 
 /** Delete one topic file and regenerate the index. Exact name only. */
 async function deleteMemoryFile(id, name) {
   const wanted = memoryNameOf(name)
   return withMemoryWriteLock(memoryWriteKey(id, wanted), () =>
-    deleteMemoryFileUnlocked(id, name, wanted),
+    withProjectLock(id, async () => {
+      await readProject(id)
+      return deleteMemoryFileUnlocked(id, name, wanted)
+    }),
   )
 }
 
-/** The delete itself. Callers must already hold the file's lock. */
+/** The delete itself. Callers must already hold the file and project locks. */
 async function deleteMemoryFileUnlocked(id, name, wanted) {
-  const files = await readMemoryFiles(id)
+  const files = await readMemoryFiles(id, { locked: true })
   const file = files.find(
     (candidate) => candidate.name === wanted || candidate.fileName === wanted,
   )
@@ -1583,59 +1811,64 @@ async function compactMemory(projectId) {
   const id = String(projectId)
   if (compacting.has(id)) return { skipped: 'in_flight' }
   compacting.add(id)
-  const moved = []
-  let before = 0
-  let budget = MEMORY_BUDGET
   try {
-    const project = await readProject(id)
-    budget = memoryBudgetOf(project)
-    const files = await readMemoryFiles(id)
-    before = memoryTotal(files)
-    if (before <= budget) return { skipped: 'under_budget', before, after: before, budget }
-    const target = Math.max(1, Math.floor(budget * MEMORY_TARGET_RATIO))
-    const plan = planFileArchive(files, target)
-    if (!plan) return { skipped: 'nothing_to_archive', before, after: before, budget }
-    await mkdir(memoryArchiveDir(id), { recursive: true })
-    for (const file of plan.moved) {
-      const destination = await uniqueArchivePath(id, file.name)
-      await moveFile(file.path, destination)
-      moved.push({ file, target: destination })
-    }
-    await writeMemoryIndex(id, plan.kept)
-    const after = memoryTotal(plan.kept)
-    const check = await listMemoryFiles(id)
-    const stillLive = plan.moved.filter((file) =>
-      check.some((candidate) => candidate.fileName === file.fileName),
-    )
-    if (stillLive.length > 0) {
-      throw new Error(
-        `the moved file(s) are still in the live memory: ${stillLive.map((file) => file.name).join(', ')}`,
-      )
-    }
-    const record = { at: Date.now(), before, after, archived: plan.moved.length }
-    // Re-read before saving: compaction can run while a task settles, and a stale
-    // copy would undo that write.
-    const latest = await readProject(id)
-    latest.lastCompaction = record
-    latest.updatedAt = Date.now()
-    await writeProject(latest)
-    return { skipped: null, ...record, budget }
-  } catch (error) {
-    for (const { file, target } of [...moved].reverse()) {
+    // Compaction moves topic files, rewrites the index and records the result
+    // in project.json. Holding the project lock across all three keeps an
+    // append or a board update from interleaving with the moved set.
+    return await withProjectLock(id, async () => {
+      const moved = []
+      let before = 0
+      let budget = MEMORY_BUDGET
       try {
-        await moveFile(target, file.path)
-      } catch {
-        // The archive still holds the file; nothing is lost either way.
+        const project = await readProject(id)
+        budget = memoryBudgetOf(project)
+        const files = await readMemoryFiles(id, { locked: true })
+        before = memoryTotal(files)
+        if (before <= budget) return { skipped: 'under_budget', before, after: before, budget }
+        const target = Math.max(1, Math.floor(budget * MEMORY_TARGET_RATIO))
+        const plan = planFileArchive(files, target)
+        if (!plan) return { skipped: 'nothing_to_archive', before, after: before, budget }
+        await mkdir(memoryArchiveDir(id), { recursive: true })
+        for (const file of plan.moved) {
+          const destination = await uniqueArchivePath(id, file.name)
+          await moveFile(file.path, destination)
+          moved.push({ file, target: destination })
+        }
+        await writeMemoryIndex(id, plan.kept)
+        const after = memoryTotal(plan.kept)
+        const check = await listMemoryFiles(id)
+        const stillLive = plan.moved.filter((file) =>
+          check.some((candidate) => candidate.fileName === file.fileName),
+        )
+        if (stillLive.length > 0) {
+          throw new Error(
+            `the moved file(s) are still in the live memory: ${stillLive.map((file) => file.name).join(', ')}`,
+          )
+        }
+        const record = { at: Date.now(), before, after, archived: plan.moved.length }
+        const latest = await readProject(id)
+        latest.lastCompaction = record
+        latest.updatedAt = Date.now()
+        await writeProject(latest)
+        return { skipped: null, ...record, budget }
+      } catch (error) {
+        for (const { file, target } of [...moved].reverse()) {
+          try {
+            await moveFile(target, file.path)
+          } catch {
+            // The archive still holds the file; nothing is lost either way.
+          }
+        }
+        if (moved.length > 0) {
+          try {
+            await writeMemoryIndex(id, await listMemoryFiles(id))
+          } catch {
+            // The next mutation regenerates it.
+          }
+        }
+        return { skipped: 'error', before, after: before, budget, reason: messageOf(error) }
       }
-    }
-    if (moved.length > 0) {
-      try {
-        await writeMemoryIndex(id, await listMemoryFiles(id))
-      } catch {
-        // The next mutation regenerates it.
-      }
-    }
-    return { skipped: 'error', before, after: before, budget, reason: messageOf(error) }
+    })
   } finally {
     compacting.delete(id)
   }
@@ -1792,6 +2025,10 @@ async function createProject(input) {
 }
 
 async function updateProject(id, patch) {
+  return withProjectLock(id, () => updateProjectUnlocked(id, patch))
+}
+
+async function updateProjectUnlocked(id, patch) {
   const project = await readProject(id)
   if (patch?.name !== undefined) project.name = text(patch.name, 120) || project.name
   if (patch?.goal !== undefined) project.goal = text(patch.goal, MAX_GOAL)
@@ -1822,16 +2059,247 @@ async function updateProject(id, patch) {
   // `coordinatorLocale` is retired. A page from an older version may still send
   // it in the bind request; unknown fields are ignored, and `normalizeProject`
   // drops the field from a project file that still carries it.
-  // Archiving hides the board, so every retained checkout goes with it. Cleanup
-  // failures are collected rather than thrown: the archive must still succeed,
-  // and a task whose cleanup failed keeps its fields so a later archive retries.
+  // Archiving marks the project as archived without removing its data; every
+  // retained checkout is still removed as a best-effort cleanup. Cleanup
+  // failures are collected rather than thrown: the archive flag must still be
+  // saved, and a task whose cleanup failed keeps its fields so a later archive
+  // retries it.
   const worktrees = patch?.archived === true ? await removeProjectWorktrees(project) : undefined
   project.updatedAt = Date.now()
   await writeProject(project)
   return { project, ...(worktrees === undefined ? {} : { worktrees }) }
 }
 
+function deletionReport(skipped = []) {
+  return {
+    workerSessions: { archived: [], alreadyGone: [], skipped, failed: [] },
+    worktrees: { removed: [], failed: [] },
+  }
+}
+
+/**
+ * Decide which worker sessions a project deletion may archive.
+ *
+ * The coordinator is never a worker, and a session id claimed by another
+ * project is ambiguous even when this board also remembers it. Both are left
+ * untouched and reported. Duplicate ids on this board are archived once.
+ */
+async function planWorkerSessionArchives(project, currentSessionId) {
+  const others = (await listProjects()).filter((candidate) => candidate.id !== project.id)
+  const foreign = new Set()
+  for (const other of others) {
+    if (typeof other.coordinatorSessionId === 'string' && other.coordinatorSessionId.trim()) {
+      foreign.add(other.coordinatorSessionId.trim())
+    }
+    for (const task of other.tasks) {
+      if (typeof task.childSessionId === 'string' && task.childSessionId.trim()) {
+        foreign.add(task.childSessionId.trim())
+      }
+    }
+  }
+  const coordinator = typeof project.coordinatorSessionId === 'string' ? project.coordinatorSessionId.trim() : ''
+  const caller = typeof currentSessionId === 'string' ? currentSessionId.trim() : ''
+  const workers = []
+  const skipped = []
+  const bySession = new Map()
+  for (const task of project.tasks) {
+    const sessionId = typeof task.childSessionId === 'string' ? task.childSessionId.trim() : ''
+    if (!sessionId) continue
+    if (sessionId === coordinator) {
+      skipped.push({ sessionId, taskId: task.id, reason: 'coordinator' })
+      continue
+    }
+    if (caller && sessionId === caller) {
+      skipped.push({ sessionId, taskId: task.id, reason: 'current_session' })
+      continue
+    }
+    if (foreign.has(sessionId)) {
+      skipped.push({ sessionId, taskId: task.id, reason: 'owned_by_another_project' })
+      continue
+    }
+    const planned = bySession.get(sessionId)
+    if (planned) {
+      planned.taskIds.push(task.id)
+      continue
+    }
+    const entry = { sessionId, taskIds: [task.id] }
+    bySession.set(sessionId, entry)
+    workers.push(entry)
+  }
+  return { workers, skipped }
+}
+
+async function archiveWorkerSessionsForDeletion(ctx, project, plan, report) {
+  if (plan.workers.length === 0) return
+  const registry = ctx.get('workspaceRegistry')
+  if (!registry || typeof registry.archiveSession !== 'function') {
+    throw httpErrorWithDetails(
+      503,
+      `Project ${project.id} was not deleted: ${plan.workers.length} worker session(s) cannot be archived because the workspaceRegistry service is unavailable. The project data is intact and the deletion can be retried.`,
+      { stage: 'archive_sessions', projectId: project.id, name: project.name, ...report },
+    )
+  }
+  for (const worker of plan.workers) {
+    try {
+      await registry.archiveSession(worker.sessionId)
+      report.workerSessions.archived.push(worker.sessionId)
+    } catch (error) {
+      if (error?.name === 'WorkspaceUnknownSessionError') {
+        // Nothing is on disk to hide; an unknown id is already as gone as an archive can make it.
+        report.workerSessions.alreadyGone.push(worker.sessionId)
+        continue
+      }
+      report.workerSessions.failed.push({
+        sessionId: worker.sessionId,
+        error: messageOf(error),
+        active: error?.name === 'WorkspaceActiveSessionError',
+      })
+    }
+  }
+  if (report.workerSessions.failed.length === 0) return
+  const active = report.workerSessions.failed.some((entry) => entry.active)
+  const reasons = report.workerSessions.failed
+    .map((entry) => `${entry.sessionId}${entry.active ? ' (active)' : ''}: ${entry.error}`)
+    .join('; ')
+  const alreadyArchived = report.workerSessions.archived.length > 0
+    ? ` ${report.workerSessions.archived.length} other worker session(s) were archived.`
+    : ''
+  throw httpErrorWithDetails(
+    active ? 409 : 500,
+    `Project ${project.id} was not deleted: could not archive worker session(s) (${reasons}).${alreadyArchived} No project files were removed; the project data is intact and the deletion can be retried after the service accepts the archive.`,
+    { stage: 'archive_sessions', projectId: project.id, name: project.name, ...report },
+  )
+}
+
+async function removeProjectWorktreesForDeletion(project, report) {
+  let changed = false
+  for (const task of project.tasks) {
+    if (!task.worktreePath && !task.branch) continue
+    try {
+      const result = await removeTaskWorktree(project, task)
+      report.worktrees.removed.push({ taskId: task.id, ...(result || {}) })
+      delete task.worktreePath
+      delete task.branch
+      delete task.worktreeDegraded
+      delete task.worktreeNote
+      changed = true
+    } catch (error) {
+      report.worktrees.failed.push({ taskId: task.id, error: messageOf(error) })
+      task.worktreeNote = `Worktree cleanup failed while deleting the project: ${messageOf(error)}`
+      changed = true
+    }
+  }
+  if (changed) {
+    project.updatedAt = Date.now()
+    try {
+      await writeProject(project)
+    } catch (error) {
+      throw httpErrorWithDetails(
+        500,
+        `Project ${project.id} was not deleted: its worktree cleanup could not be recorded (${messageOf(error)}). No project files were removed; the project data is intact and the cleanup can be retried.`,
+        { stage: 'record_cleanup', projectId: project.id, name: project.name, ...report },
+      )
+    }
+  }
+  if (report.worktrees.failed.length === 0) return
+  const reasons = report.worktrees.failed.map((entry) => `${entry.taskId}: ${entry.error}`).join('; ')
+  const archived = report.workerSessions.archived.length > 0
+    ? ` ${report.workerSessions.archived.length} worker session(s) were already archived.`
+    : ''
+  throw httpErrorWithDetails(
+    500,
+    `Project ${project.id} was not deleted: could not remove worktree/branch for task(s) (${reasons}).${archived} The project data is intact and the cleanup can be retried.`,
+    { stage: 'worktrees', projectId: project.id, name: project.name, ...report },
+  )
+}
+
+/**
+ * Permanently remove one project's own data under the projects directory.
+ *
+ * Everything that can refuse the operation (a live worker, an archive the
+ * service rejected, a worktree that could not be removed) is handled before
+ * the project directory is renamed out of the board namespace. A retry can
+ * therefore finish any interrupted cleanup with the same confirmation name.
+ * The rename is the commit point: after it, every index is dropped before the
+ * best-effort recursive erase, and an erase failure is reported rather than
+ * hidden. User workspaces and session logs are never deletion targets.
+ */
+async function deleteProject(ctx, projectId, confirmName, options = {}) {
+  return withProjectLock(projectId, () => deleteProjectUnlocked(ctx, projectId, confirmName, options))
+}
+
+async function deleteProjectUnlocked(ctx, projectId, confirmName, options = {}) {
+  const project = await readProject(projectId)
+  const confirmation = typeof confirmName === 'string' ? confirmName.trim() : ''
+  if (!confirmation) {
+    throw httpError(400, 'confirm_name_required: type the project name to confirm permanent deletion')
+  }
+  if (confirmation !== project.name) {
+    throw httpError(400, 'confirmation_mismatch: the confirmation does not match the project name')
+  }
+  if (compacting.has(projectId)) {
+    throw httpError(409, 'project_busy: a memory compaction is in progress; retry deleting the project after it finishes')
+  }
+  // A task can be marked resolved/review by the human while its worker still
+  // holds a controller. Either signal means work is live: never pull the board
+  // out from under it.
+  const liveTasks = project.tasks.filter((task) => workerIsLive(task) || controllers.has(task.id))
+  if (liveTasks.length > 0) {
+    const listed = liveTasks.map((task) => `${task.id} (${task.status})`).join(', ')
+    throw httpErrorWithDetails(
+      409,
+      `project_has_active_workers: cannot delete project ${project.id} while worker task(s) ${listed} are still active. Stop or finish them and retry.`,
+      {
+        stage: 'active_workers',
+        projectId: project.id,
+        name: project.name,
+        activeTasks: liveTasks.map((task) => ({ id: task.id, title: task.title, status: task.status })),
+      },
+    )
+  }
+
+  const plan = await planWorkerSessionArchives(project, options?.currentSessionId)
+  const report = deletionReport(plan.skipped)
+  await archiveWorkerSessionsForDeletion(ctx, project, plan, report)
+  await removeProjectWorktreesForDeletion(project, report)
+
+  const canonical = projectDir(projectId)
+  const tombstone = join(rootDir(), `.deleting-${projectId}-${randomBytes(6).toString('hex')}`)
+  try {
+    await rename(canonical, tombstone)
+  } catch (error) {
+    throw httpErrorWithDetails(
+      500,
+      `Project ${projectId} was not deleted: its files could not be moved out of the projects directory (${messageOf(error)}). The project data is intact and the cleanup can be retried.`,
+      { stage: 'remove_files', projectId, name: project.name, ...report },
+    )
+  }
+  for (const task of project.tasks) controllers.delete(task.id)
+  forgetProjectIndexes(projectId)
+
+  const cleanup = { complete: true, warning: '' }
+  try {
+    await rm(tombstone, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+  } catch (error) {
+    cleanup.complete = false
+    cleanup.warning = `Project ${projectId} was removed from the board, but some of its leftover files could not be erased (${messageOf(error)}).`
+    console.warn(`projects: deletion of ${projectId} left files behind: ${messageOf(error)}`)
+  }
+  return {
+    deleted: true,
+    id: project.id,
+    name: project.name,
+    workerSessions: report.workerSessions,
+    worktrees: report.worktrees,
+    cleanup,
+  }
+}
+
 async function addTask(id, input) {
+  return withProjectLock(id, () => addTaskUnlocked(id, input))
+}
+
+async function addTaskUnlocked(id, input) {
   const project = await readProject(id)
   if (project.tasks.length >= MAX_TASKS) throw httpError(409, 'too_many_tasks')
   // Normalized here as well as in `normalizeTask`, so the ceiling is enforced
@@ -1869,6 +2337,10 @@ async function addTask(id, input) {
  * human may set before calling in here.
  */
 async function updateTask(projectId, taskId, patch) {
+  return withProjectLock(projectId, () => updateTaskUnlocked(projectId, taskId, patch))
+}
+
+async function updateTaskUnlocked(projectId, taskId, patch) {
   const project = await readProject(projectId)
   const task = project.tasks.find((candidate) => candidate.id === taskId)
   if (!task) throw httpError(404, 'task_not_found')
@@ -1879,8 +2351,18 @@ async function updateTask(projectId, taskId, patch) {
   // the worker that already ran the task. Refusing at the ceiling is deliberate:
   // silently cutting the old brief or the new paragraph would lose work.
   if (patch?.appendBrief !== undefined) {
-    const addition = text(patch.appendBrief, MAX_BRIEF).trim()
+    const rawAddition = typeof patch.appendBrief === 'string' ? patch.appendBrief : ''
+    const addition = rawAddition.trim()
     if (addition) {
+      // Check the appended paragraph before combining it: a truncated input
+      // would otherwise look like a short, successful append when the brief is
+      // still empty (or nearly so).
+      if (addition.length > MAX_BRIEF) {
+        throw httpError(
+          400,
+          `brief_too_long: the appended text is ${addition.length} of ${MAX_BRIEF} characters; shorten it before appending`,
+        )
+      }
       const combined = task.brief.trim() ? `${task.brief.trimEnd()}\n\n${addition}` : addition
       if (combined.length > MAX_BRIEF) {
         throw httpError(
@@ -1949,16 +2431,19 @@ async function resolveTask(projectId, taskId, patch) {
  * through this door either.
  */
 async function approveTask(projectId, taskId) {
-  const project = await readProject(projectId)
-  const task = project.tasks.find((candidate) => candidate.id === taskId)
-  if (!task) throw httpError(404, 'task_not_found')
-  // Approving an already-approved task is a no-op, not an error: the caller is
-  // asking for a state the task is already in.
-  if (task.approved) return { project, task }
-  // A running worker already passed the gate; flipping the flag now would only
-  // rewrite the audit trail. Reject instead of pretending something changed.
-  if (task.status === 'running') throw httpError(400, 'task_already_running')
-  return updateTask(projectId, taskId, { approved: true })
+  return withProjectLock(projectId, async () => {
+    const project = await readProject(projectId)
+    const task = project.tasks.find((candidate) => candidate.id === taskId)
+    if (!task) throw httpError(404, 'task_not_found')
+    // Approving an already-approved task is a no-op, not an error: the caller is
+    // asking for a state the task is already in.
+    if (task.approved) return { project, task }
+    // A running worker already passed the gate; flipping the flag now would only
+    // rewrite the audit trail. Reject instead of pretending something changed.
+    if (task.status === 'running') throw httpError(400, 'task_already_running')
+    // Already inside the project lock: use the unlocked writer.
+    return updateTaskUnlocked(projectId, taskId, { approved: true })
+  })
 }
 
 /**
@@ -2298,9 +2783,10 @@ async function removeTaskWorktree(project, task) {
 
 /**
  * Remove every worktree recorded on a project's tasks. Used when a project is
- * archived: the board is hidden, so leaving checkouts behind would strand them.
- * Failures are collected, not thrown: archiving must still succeed, and a task
- * whose cleanup failed keeps its fields so a later archive retries it.
+ * archived: the project stays visible with its Archived badge, but leaving
+ * checkouts behind would strand them. Failures are collected, not thrown:
+ * archiving must still succeed, and a task whose cleanup failed keeps its
+ * fields so a later archive retries it.
  */
 async function removeProjectWorktrees(project) {
   const removed = []
@@ -2340,6 +2826,10 @@ async function removeProjectWorktrees(project) {
  * recovery path.
  */
 async function removeTask(ctx, projectId, taskId, action = '') {
+  return withProjectLock(projectId, () => removeTaskUnlocked(ctx, projectId, taskId, action))
+}
+
+async function removeTaskUnlocked(ctx, projectId, taskId, action = '') {
   const project = await readProject(projectId)
   const index = project.tasks.findIndex((candidate) => candidate.id === taskId)
   if (index < 0) throw httpError(404, 'task_not_found')
@@ -2670,15 +3160,19 @@ function continuationPrompt(project, task, workdir, notes) {
  * live tree root. That is exactly "the same task, next stage": the worker keeps
  * the context it built, and the task keeps its id and its recorded session.
  *
- * The task is marked live *before* the message is accepted, because a settle for
- * this session must land on the task: `settleWorker` ignores a task that still
- * carries the previous run's `finishedAt`. Nothing is written until delivery
- * succeeds, so a refused continuation leaves the stored row untouched and the
- * caller can fall back to a fresh session.
+ * The running state (status, cleared `finishedAt`, consumed pending notes) is
+ * persisted before delivery. A settle for this session can arrive immediately,
+ * and `settleWorker` ignores a task that still carries the previous run's
+ * `finishedAt`. If the delivery is refused, the previous task and project fields
+ * are restored (and the stored row is rolled back), so the caller can fall back
+ * to a fresh session. A failed first write, or a failed rollback after a refused
+ * delivery, is fatal to dispatch: nothing was delivered on the first, and on the
+ * second starting another worker on a row that still claims to be running would
+ * hide the broken state.
  *
- * @returns `{ message }` when the task was continued, `{ failed }` with the
- *   service's reason when it could not be (a session that was archived, deleted,
- *   or created by another coordinator session is not resumable).
+ * @returns `{ message }` when the task was continued, `{ failed, fatal? }` with
+ *   the service's reason when it could not be (a session that was archived,
+ *   deleted, or created by another coordinator session is not resumable).
  */
 async function continueTask(ctx, exec, project, task, note) {
   const subagents = ctx.get('subagents')
@@ -2688,11 +3182,32 @@ async function continueTask(ctx, exec, project, task, note) {
   const notes = continuationNotes(task, note)
   const candidate = task.worktreePath || project.workspace
   const workdir = candidate && (await isDirectory(candidate)) ? candidate : ''
+  const prompt = continuationPrompt(project, task, workdir, notes)
   // The signal owns this delivery only: once the target's inbox has accepted the
   // message, aborting it no longer stops the resumed run (the subagent service
   // documents that boundary for `sendMessage`). Unloading the plugin therefore
   // cancels an in-flight hand-off, not a worker that already started on it.
   const controller = new AbortController()
+  const optional = {}
+  for (const key of ['finishedAt', 'stopReason', 'startedAt', 'pendingNotes']) {
+    optional[key] = Object.prototype.hasOwnProperty.call(task, key) ? { value: task[key] } : null
+  }
+  const previous = {
+    status: task.status,
+    output: task.output,
+    updatedAt: task.updatedAt,
+    projectUpdatedAt: project.updatedAt,
+  }
+  const restore = () => {
+    task.status = previous.status
+    task.output = previous.output
+    task.updatedAt = previous.updatedAt
+    project.updatedAt = previous.projectUpdatedAt
+    for (const key of Object.keys(optional)) {
+      if (optional[key]) task[key] = optional[key].value
+      else delete task[key]
+    }
+  }
   task.status = 'running'
   delete task.finishedAt
   delete task.stopReason
@@ -2700,23 +3215,38 @@ async function continueTask(ctx, exec, project, task, note) {
   task.startedAt = Date.now()
   task.updatedAt = Date.now()
   project.updatedAt = Date.now()
+  // Deliver these instructions now, so consume them in the same durable write
+  // that marks the task live. A rollback below restores them on a refused send.
+  delete task.pendingNotes
+  try {
+    await writeProject(project)
+  } catch (error) {
+    restore()
+    // Nothing was delivered: do not fall through and start a fresh worker on
+    // a store that just refused a write. Surface it as fatal to dispatch.
+    return { failed: `the continuation could not be recorded before delivery: ${messageOf(error)}`, fatal: true }
+  }
   let messageId
   try {
     messageId = await subagents.sendMessage(
       exec.agent,
       task.childSessionId,
-      [{ type: 'text', text: continuationPrompt(project, task, workdir, notes) }],
+      [{ type: 'text', text: prompt }],
       { signal: controller.signal },
     )
   } catch (error) {
+    restore()
+    try {
+      await writeProject(project)
+    } catch (rollbackError) {
+      return {
+        failed: `${messageOf(error)} (the task's previous state could not be restored: ${messageOf(rollbackError)})`,
+        fatal: true,
+      }
+    }
     return { failed: messageOf(error) }
   }
   controllers.set(task.id, controller)
-  // Delivered: the next continuation must not repeat these instructions.
-  delete task.pendingNotes
-  task.updatedAt = Date.now()
-  project.updatedAt = Date.now()
-  await writeProject(project)
   const worker = task.childName || task.childSessionId
   const stage = notes.length > 0 ? ' The follow-up instruction was delivered with it.' : ''
   return {
@@ -2786,6 +3316,15 @@ function dependencyCycle(task, byId) {
 }
 
 async function dispatchTask(ctx, exec, projectId, taskId, note = '') {
+  // The whole gate → start → write sequence is one critical section. Concurrent
+  // dispatch calls must observe each other's running tasks, otherwise both can
+  // pass the concurrency gate or overwrite the same task row.
+  return withProjectLock(projectId, () =>
+    dispatchTaskUnlocked(ctx, exec, projectId, taskId, note),
+  )
+}
+
+async function dispatchTaskUnlocked(ctx, exec, projectId, taskId, note = '') {
   const subagents = ctx.get('subagents')
   if (!subagents) throw new Error('The subagent service is unavailable in this profile, so no worker can start.')
   if (!exec?.agent) throw new Error('projects_dispatch needs a calling agent (exec.agent was undefined).')
@@ -2856,13 +3395,16 @@ async function dispatchTask(ctx, exec, projectId, taskId, note = '') {
     } else {
       const continued = await continueTask(ctx, exec, project, task, note)
       if (continued.message) return continued.message
+      // A refused send whose rollback also failed leaves a running-looking row
+      // that no worker owns. Do not hide it behind a fresh worker.
+      if (continued.fatal) throw new Error(`Could not continue task ${task.id}: ${continued.failed}`)
       continueFailure = continued.failed
     }
   }
   // A fresh session reads the whole brief, which already contains every
   // append_brief paragraph, so only this call's note is new to it.
   const notes = note ? [note] : []
-  const memoryFiles = await readMemoryFiles(project.id)
+  const memoryFiles = await readMemoryFiles(project.id, { locked: true })
   const controller = new AbortController()
   let cwd = project.workspace && (await isDirectory(project.workspace)) ? project.workspace : undefined
   // Per-task isolation is opt-in. A task that already recorded a checkout keeps
@@ -2971,12 +3513,22 @@ async function dispatchTask(ctx, exec, projectId, taskId, note = '') {
   return `Dispatched task ${task.id} to worker ${started.name} (session ${started.childId})${routeNote}${effortNote}${presetNote}.${isolationNote} It runs in the background; its final message lands on the task when it settles.${fallbackNote}`
 }
 
-async function settleWorker(info) {
-  if (!info || typeof info.id !== 'string') return
-  const projects = await listProjects()
-  for (const project of projects) {
+/** Settle a task in one project under its lock; returns whether that project owns the session. */
+async function settleWorkerInProject(projectId, info) {
+  let found = false
+  await withProjectLock(projectId, async () => {
+    // Re-read inside the lock: the index lookup may have raced with a dispatch,
+    // a task update, or another settlement. A concurrent writer may have moved
+    // the session, so the caller falls back to a fresh listing when it is gone.
+    let project
+    try {
+      project = await readProject(projectId)
+    } catch {
+      return
+    }
     const task = project.tasks.find((candidate) => candidate.childSessionId === info.id)
-    if (!task) continue
+    if (!task) return
+    found = true
     // `finishedAt` is the run's end marker, not the status: the human may have
     // accepted the task while its worker was still running, and that verdict must
     // not swallow the worker's final message. Only a run that already settled is
@@ -2991,36 +3543,89 @@ async function settleWorker(info) {
     project.updatedAt = Date.now()
     await writeProject(project)
     controllers.delete(task.id)
-    return
-  }
+  })
+  return found
 }
 
-// ---------------------------------------------------------------------------
-// Model catalog
-
-/** Successful enumerations, keyed by the provider set they were built from. */
-const modelCache = new Map()
+async function settleWorker(info) {
+  if (!info || typeof info.id !== 'string') return
+  // The common case is one indexed owner: go straight to its project instead
+  // of reading every board on each worker completion. A missing or ambiguous
+  // index entry falls back to a fresh listing, which also refreshes the index
+  // from disk and preserves the longest-idle-owner ordering for duplicates.
+  const indexed = [...(childSessionProjects.get(childSessionKey(info.id)) ?? [])]
+  if (indexed.length === 1 && await settleWorkerInProject(indexed[0], info)) return
+  const projects = await listProjects()
+  const owner = projects.find((project) =>
+    project.tasks.some((candidate) => candidate.childSessionId === info.id),
+  )
+  if (!owner) return
+  await settleWorkerInProject(owner.id, info)
+}
 const MODEL_CACHE_MS = 60_000
+const MODEL_FAILURE_CACHE_MS = 5_000
+const MODEL_RESOLVE_CONCURRENCY = 4
+/**
+ * Catalog caches are scoped to one service instance *and* one DSH_HOME. A test
+ * or a restarted profile therefore never inherits rows from another data home,
+ * and a provider outage is retried after a short TTL rather than locking the
+ * picker out for a full minute.
+ */
+const catalogCaches = new WeakMap()
+
+function catalogCacheFor(service) {
+  const home = dshHome()
+  let state = catalogCaches.get(service)
+  if (!state || state.home !== home) {
+    state = { home, entries: new Map() }
+    catalogCaches.set(service, state)
+  }
+  return state.entries
+}
+
+/**
+ * Cache one async adapter answer. Successful and empty answers live for
+ * MODEL_CACHE_MS; failures are kept for MODEL_FAILURE_CACHE_MS so one broken
+ * provider cannot turn every board refresh into another slow adapter call.
+ * Concurrent callers share the same in-flight promise (single flight).
+ */
+function cachedCatalogValue(cache, key, load) {
+  const cached = cache.get(key)
+  if (cached && cached.pending) return cached.pending
+  if (cached) {
+    const age = Date.now() - cached.at
+    const ttl = cached.ok ? MODEL_CACHE_MS : MODEL_FAILURE_CACHE_MS
+    if (age >= 0 && age < ttl) return Promise.resolve(cached.value)
+  }
+  const pending = (async () => {
+    try {
+      const outcome = await load()
+      cache.set(key, { at: Date.now(), ok: outcome.ok, value: outcome.value })
+      return outcome.value
+    } catch (error) {
+      cache.delete(key)
+      throw error
+    }
+  })()
+  cache.set(key, { pending })
+  return pending
+}
 
 /**
  * Read the reasoning levels one exact provider/model route accepts.
  *
  * Efforts are provider-owned opaque ids, so nothing here is enumerated locally:
- * the adapter answers, and an adapter that reports no `reasoning` (or throws)
- * yields `{ efforts: [] }` — "this route exposes no choice", which is different
- * from "the effort is empty". Never let one model's failure blank the picker.
+ * the adapter answers. A missing reasoning block yields `{ efforts: [] }` —
+ * "this route exposes no choice", which is different from "the effort is
+ * empty". The caller catches adapter failures and remembers them briefly; never
+ * let one model's failure blank the picker.
  *
  * The display field is `name`, matching the Host's own `ModelReasoningEffort`
  * shape (`{ id, name, description? }`) that the page's pickers read; the model
- * entries above keep `label` because that is their existing contract.
+ * entries keep `label` because that is their existing contract.
  */
 async function reasoningOf(llm, providerId, modelId) {
-  let resolved
-  try {
-    resolved = await llm.resolveModelInfo(providerId, modelId)
-  } catch {
-    return { efforts: [] }
-  }
+  const resolved = await llm.resolveModelInfo(providerId, modelId)
   const reasoning = resolved && typeof resolved === 'object' ? resolved.reasoning : undefined
   if (!reasoning || !Array.isArray(reasoning.efforts)) return { efforts: [] }
   const efforts = []
@@ -3038,16 +3643,29 @@ async function reasoningOf(llm, providerId, modelId) {
   return { efforts, ...(defaultEffort === undefined ? {} : { defaultEffort }) }
 }
 
+function advertisedModels(value) {
+  const models = []
+  for (const model of Array.isArray(value) ? value : []) {
+    if (!model || typeof model.id !== 'string' || !model.id) continue
+    models.push({
+      id: model.id,
+      ...(typeof model.name === 'string' && model.name ? { name: model.name } : {}),
+      ...(typeof model.description === 'string' && model.description ? { description: model.description } : {}),
+    })
+  }
+  return models
+}
+
 /**
  * Enumerate the LLM routes a worker may be pinned to, for the page's model
  * picker.
  *
  * The `llm` service is the only source of truth: `listProviders()` is sync,
- * `listModels(provider)` is async and may reach the network, so each provider is
- * isolated — one unreachable catalog must not blank the whole picker. When the
- * service is absent (a profile without an LLM adapter) or advertises nothing,
- * the answer is `enumerable: false` so the page falls back to free text instead
- * of offering an empty list.
+ * `listModels(provider)` is async and may reach the network, so providers are
+ * queried concurrently and isolated — one unreachable catalog must not blank
+ * the whole picker. When the service is absent (a profile without an LLM
+ * adapter) or advertises nothing, the answer is `enumerable: false` so the page
+ * falls back to free text instead of offering an empty list.
  *
  * Each entry's `id` is the `provider/model` route string that `project.model` and
  * `task.model` store, so the picker can round-trip a choice without guessing.
@@ -3056,11 +3674,12 @@ async function reasoningOf(llm, providerId, modelId) {
  * accepts, as `{ id, name, description? }`, plus `defaultEffort` when the
  * adapter declares one. `listModels()` does NOT expose reasoning — only
  * `resolveModelInfo(provider, model)` returns `reasoning` — so this costs one
- * extra adapter call per model. That is the same projection the Host's own model
- * selector builds (`dsh-api-session-controller/src/catalog.ts`), and it is
- * isolated per model: a route whose metadata cannot be resolved still appears in
- * the picker with `efforts: []`, so the page can degrade that row to free text
- * instead of losing the model.
+ * extra adapter call per model. Those calls are bounded (four at a time) and
+ * cached per route. That is the same projection the Host's own model selector
+ * builds (`dsh-api-session-controller/src/catalog.ts`), and it is isolated per
+ * model: a route whose metadata cannot be resolved still appears in the picker
+ * with `efforts: []`, so the page can degrade that row to free text instead of
+ * losing the model. Original provider and model ordering is preserved.
  */
 async function listModelChoices(ctx) {
   const llm = ctx.get('llm')
@@ -3079,35 +3698,45 @@ async function listModelChoices(ctx) {
     .filter(Boolean)
   if (ids.length === 0) return { models: [], enumerable: false }
 
-  const cacheKey = ids.join('\n')
-  const cached = modelCache.get(cacheKey)
-  if (cached && Date.now() - cached.at < MODEL_CACHE_MS) return { models: cached.models, enumerable: true }
-
+  const cache = catalogCacheFor(llm)
   const canResolve = typeof llm.resolveModelInfo === 'function'
-  const models = []
-  for (const providerId of ids) {
-    let advertised
-    try {
-      advertised = await llm.listModels(providerId)
-    } catch {
-      continue
-    }
-    for (const model of Array.isArray(advertised) ? advertised : []) {
-      if (!model || typeof model.id !== 'string' || !model.id) continue
-      const reasoning = canResolve ? await reasoningOf(llm, providerId, model.id) : { efforts: [] }
-      models.push({
-        id: `${providerId}/${model.id}`,
-        provider: providerId,
-        model: model.id,
-        label: typeof model.name === 'string' && model.name ? model.name : model.id,
-        ...(typeof model.description === 'string' && model.description ? { description: model.description } : {}),
-        efforts: reasoning.efforts,
-        ...(reasoning.defaultEffort === undefined ? {} : { defaultEffort: reasoning.defaultEffort }),
-      })
-    }
+  const catalogs = await Promise.all(ids.map(async (providerId) => {
+    const advertised = await cachedCatalogValue(cache, 'models:' + JSON.stringify(providerId), async () => {
+      try {
+        return { ok: true, value: advertisedModels(await llm.listModels(providerId)) }
+      } catch {
+        return { ok: false, value: [] }
+      }
+    })
+    return { providerId, advertised }
+  }))
+  const routes = []
+  for (const { providerId, advertised } of catalogs) {
+    for (const model of advertised) routes.push({ providerId, model })
   }
+  const reasoning = canResolve
+    ? await mapWithConcurrency(routes, MODEL_RESOLVE_CONCURRENCY, (route) =>
+      cachedCatalogValue(cache, 'reasoning:' + JSON.stringify([route.providerId, route.model.id]), async () => {
+        try {
+          return { ok: true, value: await reasoningOf(llm, route.providerId, route.model.id) }
+        } catch {
+          return { ok: false, value: { efforts: [] } }
+        }
+      }))
+    : routes.map(() => ({ efforts: [] }))
+  const models = routes.map(({ providerId, model }, index) => {
+    const effort = reasoning[index]
+    return {
+      id: `${providerId}/${model.id}`,
+      provider: providerId,
+      model: model.id,
+      label: model.name || model.id,
+      ...(model.description ? { description: model.description } : {}),
+      efforts: effort.efforts,
+      ...(effort.defaultEffort === undefined ? {} : { defaultEffort: effort.defaultEffort }),
+    }
+  })
   if (models.length === 0) return { models: [], enumerable: false }
-  modelCache.set(cacheKey, { at: Date.now(), models })
   return { models, enumerable: true }
 }
 
@@ -3115,12 +3744,14 @@ async function listModelChoices(ctx) {
 async function listPresetChoices(ctx) {
   const registry = ctx.get('agentPresets')
   if (!registry || typeof registry.list !== 'function') return { presets: [], enumerable: false }
-  let rows
-  try {
-    rows = await registry.list()
-  } catch {
-    return { presets: [], enumerable: false }
-  }
+  const cache = catalogCacheFor(registry)
+  const rows = await cachedCatalogValue(cache, 'presets', async () => {
+    try {
+      return { ok: true, value: await registry.list() }
+    } catch {
+      return { ok: false, value: [] }
+    }
+  })
   const presets = (Array.isArray(rows) ? rows : [])
     .filter((row) => row && typeof row.id === 'string' && row.id)
     .map((row) => ({
@@ -3218,6 +3849,15 @@ async function routeRequest(ctx, method, path, req, searchParams) {
     if (!registry || typeof registry.unarchiveSession !== 'function') {
       throw httpError(503, 'workspace_registry_unavailable')
     }
+    // Only sessions this plugin recorded on a project (its coordinator or one
+    // of its workers) may be restored through this route. Without the ownership
+    // check any same-origin caller could unarchive an unrelated workspace session.
+    const projects = await listProjects()
+    const owned = projects.some((project) =>
+      project.coordinatorSessionId === sessionId
+      || project.tasks.some((task) => task.childSessionId === sessionId),
+    )
+    if (!owned) throw httpError(404, 'session_not_found')
     await registry.unarchiveSession(sessionId)
     return { status: 200, body: { restored: true } }
   }
@@ -3227,8 +3867,7 @@ async function routeRequest(ctx, method, path, req, searchParams) {
   // free-text field instead of an empty dropdown.
   if (parts.length === 1 && parts[0] === 'models') {
     if (method !== 'GET') throw httpError(405, 'method_not_allowed')
-    const models = await listModelChoices(ctx)
-    const presets = await listPresetChoices(ctx)
+    const [models, presets] = await Promise.all([listModelChoices(ctx), listPresetChoices(ctx)])
     return { status: 200, body: { ...models, presets: presets.presets, presetsEnumerable: presets.enumerable } }
   }
 
@@ -3265,6 +3904,14 @@ async function routeRequest(ctx, method, path, req, searchParams) {
       // `worktrees` is present only on an archive request: it reports what the
       // cleanup removed and what it could not, without failing the archive.
       return { status: 200, body: { project, ...(worktrees === undefined ? {} : { worktrees }) } }
+    }
+    if (method === 'DELETE') {
+      // Deletion is destructive and irreversible: the request must echo the
+      // project's exact name, on top of the JSON content type and CSRF header
+      // every write route already requires.
+      const body = await readJson(req)
+      const result = await deleteProject(ctx, projectId, body?.confirmName)
+      return { status: 200, body: result }
     }
     throw httpError(405, 'method_not_allowed')
   }
@@ -3429,8 +4076,19 @@ function createRouteHandler(ctx) {
       const result = await routeRequest(ctx, method, path, req, url.searchParams)
       send(res, result.status, result.body)
     } catch (error) {
-      const status = Number(error?.status) || 500
-      send(res, status, { error: messageOf(error) })
+      const status = Number(error?.status)
+      if (Number.isInteger(status) && status >= 400 && status <= 599) {
+        // Controlled errors may carry the cleanup already completed, so the
+        // page can report a retryable partial failure instead of guessing.
+        send(res, status, { error: error.message, ...(error.details ? { details: error.details } : {}) })
+        return
+      }
+      // Unexpected exceptions can carry absolute paths, stack details, or
+      // filesystem internals. Log them with a correlation id for the operator;
+      // send the browser only that id, never the exception text.
+      const requestId = randomBytes(6).toString('hex')
+      console.warn(`projects: request ${requestId} failed: ${messageOf(error)}`)
+      send(res, 500, { error: 'internal_error', requestId })
     }
   }
 }
@@ -3914,14 +4572,60 @@ function registerTools(ctx) {
         text(args?.note, MAX_NOTE).trim(),
       ),
   })
+
+  register({
+    name: 'projects_delete',
+    description:
+      'PERMANENTLY delete one project and its DSH-owned data: project.json, every task, shared memory (including archives), and recorded task worktrees/branches. The user workspace directory is never touched, and DSH session logs are never physically deleted. Worker sessions recorded on the project are only archived, best effort; the coordinator and sessions owned by another project or by the caller are left untouched and reported. Refuses while a worker task is active or a cleanup step fails, with a retryable diagnostic and without removing project data. Requires confirm_name to equal the project name exactly; never guess it — ask the human for explicit confirmation first.',
+    parameters: {
+      type: 'object',
+      properties: {
+        project_id: { type: 'string', description: 'Project id to delete permanently.' },
+        confirm_name: {
+          type: 'string',
+          description: 'The exact current project name, typed by the human to confirm this irreversible deletion.',
+        },
+      },
+      required: ['project_id', 'confirm_name'],
+      additionalProperties: false,
+    },
+    output: TEXT_OUTPUT,
+    execute: async (args, exec) => {
+      const result = await deleteProject(ctx, String(args?.project_id || ''), args?.confirm_name, {
+        currentSessionId: exec?.agent?.id,
+      })
+      const sessions = result.workerSessions
+      const worktrees = result.worktrees
+      const lines = [
+        `Deleted project ${result.id} "${result.name}" and its DSH-owned data (project.json, tasks, shared memory, recorded worktrees). The workspace directory and session logs were not deleted.`,
+        `Worker sessions: archived ${sessions.archived.length}, already gone ${sessions.alreadyGone.length}, skipped ${sessions.skipped.length}, failed ${sessions.failed.length}.`,
+      ]
+      if (sessions.archived.length) lines.push(`Archived worker sessions: ${sessions.archived.join(', ')}.`)
+      if (sessions.alreadyGone.length) lines.push(`Already absent worker sessions: ${sessions.alreadyGone.join(', ')}.`)
+      if (sessions.skipped.length) {
+        lines.push(
+          `Left untouched worker sessions: ${sessions.skipped
+            .map((entry) => `${entry.sessionId} (${entry.reason})`)
+            .join(', ')}.`,
+        )
+      }
+      lines.push(`Worktrees/branches: removed ${worktrees.removed.length}, failed ${worktrees.failed.length}.`)
+      if (result.cleanup?.warning) lines.push(`Cleanup warning: ${result.cleanup.warning}`)
+      else lines.push('Cleanup complete: the project files under the projects directory were erased.')
+      return lines.join('\n')
+    },
+  })
 }
 
 // ---------------------------------------------------------------------------
 // Plugin
 
 export function apply(ctx) {
-  // The effect body runs now and returns the teardown: unloading the plugin
-  // cancels every worker it started instead of leaving orphaned children.
+  // The effect body runs now and returns the teardown. The signal can cancel a
+  // start or a continuation before it is accepted; an accepted turn may keep
+  // running (sendMessage documents that abort does not stop a delivered turn).
+  // After unload its settlement is no longer recorded, so the controller is
+  // cleared rather than promising a cancellation this layer cannot perform.
   ctx.effect(() => () => {
     for (const controller of controllers.values()) {
       try {
@@ -3931,7 +4635,7 @@ export function apply(ctx) {
       }
     }
     controllers.clear()
-  }, 'projects: stop workers on unload')
+  }, 'projects: cancel pending dispatches on unload')
 
   // One synchronous scan so a coordinator Session that was already running when
   // the plugin loaded still finds its project on the next assembly.
@@ -3976,16 +4680,19 @@ export function apply(ctx) {
 
   // Worker settlement: `subagent/end` carries the child's final assistant
   // message, which becomes the task output the human reviews.
-  if (ctx.get('subagents')) {
-    try {
-      ctx.on('subagent/end', (info) => {
-        void settleWorker(info).catch((error) => {
-          console.warn(`projects: could not record worker ${info?.id}: ${messageOf(error)}`)
-        })
+  // Subscribe unconditionally: a tool can only be invoked once the subagent
+  // service exists, so that service may be mounted after this plugin. Gating
+  // the subscription on ctx.get('subagents') at apply time would silently drop
+  // every later settlement event. The listener only writes when a task's child
+  // session matches the event, and on unload it is removed with the fiber.
+  try {
+    ctx.on('subagent/end', (info) => {
+      void settleWorker(info).catch((error) => {
+        console.warn(`projects: could not record worker ${info?.id}: ${messageOf(error)}`)
       })
-    } catch (error) {
-      console.warn(`projects: subagent/end listener unavailable: ${messageOf(error)}`)
-    }
+    })
+  } catch (error) {
+    console.warn(`projects: subagent/end listener unavailable: ${messageOf(error)}`)
   }
 }
 

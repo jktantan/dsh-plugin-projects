@@ -1,5 +1,5 @@
 {
-  "name": "@fatwang2/dsh-projects",
+  "name": "@jktantan/dsh-plugin-projects",
   "version": "0.3.2",
   "type": "module",
   "description": "Adds a Projects board to the left sidebar. One goal, many parallel tasks: a coordinator splits the work, workers run each task in the project folder, and you review the results.",
@@ -15,12 +15,13 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/fatwang2/dsh-projects.git"
+    "url": "git+https://github.com/jktantan/dsh-plugin-projects.git"
   },
-  "homepage": "https://github.com/fatwang2/dsh-projects#readme",
+  "homepage": "https://github.com/jktantan/dsh-plugin-projects#readme",
   "bugs": {
-    "url": "https://github.com/fatwang2/dsh-projects/issues"
+    "url": "https://github.com/jktantan/dsh-plugin-projects/issues"
   },
+  "author": "jktantan",
   "license": "MIT",
   "publishConfig": {
     "access": "public"

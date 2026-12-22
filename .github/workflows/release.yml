@@ -6,8 +6,9 @@ name: Release
 #
 # The version comes from package.json; the tag must be v<version> or the run fails.
 # Authentication uses npm trusted publishing (OIDC), so no token is stored in this repo.
-# One-time setup on npmjs.com: package settings -> Trusted publisher -> GitHub Actions,
-# user fatwang2, repository dsh-projects, workflow release.yml, environment npm.
+# The npm package is @jktantan/dsh-plugin-projects. One-time setup on npmjs.com:
+# package settings -> Trusted publisher -> GitHub Actions, user jktantan,
+# repository dsh-plugin-projects, workflow release.yml, environment npm.
 on:
   push:
     tags: ["v*"]
@@ -21,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: npm
-      url: https://www.npmjs.com/package/@fatwang2/dsh-projects
+      url: https://www.npmjs.com/package/@jktantan/dsh-plugin-projects
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -51,8 +52,8 @@ jobs:
         # Skips a version that is already on npm, e.g. a release published by hand.
         run: |
           version="$(node -p "require('./package.json').version")"
-          if npm view "@fatwang2/dsh-projects@${version}" version >/dev/null 2>&1; then
-            echo "@fatwang2/dsh-projects@${version} is already published; skipping."
+          if npm view "@jktantan/dsh-plugin-projects@${version}" version >/dev/null 2>&1; then
+            echo "@jktantan/dsh-plugin-projects@${version} is already published; skipping."
           else
             npm publish --access public --provenance
           fi

@@ -94,7 +94,7 @@ function applyWithFakes(options = {}) {
         return () => {}
       },
       getLocale() {
-        return { active: 'zh' }
+        return { active: options.locale || 'zh' }
       },
     },
     slots: {
@@ -148,7 +148,7 @@ before(async () => {
 })
 
 test('declares the module id and its services', () => {
-  assert.equal(registration.id, '@fatwang2/dsh-projects')
+  assert.equal(registration.id, '@jktantan/dsh-plugin-projects')
   assert.deepEqual(plugin.inject, ['slots', 'locale', 'uiWorkspace', 'sessions'])
   assert.equal(typeof plugin.apply, 'function')
 })
@@ -1877,14 +1877,15 @@ test('the two project surfaces are Host-shaped dialogs, not page regions', () =>
   assert.doesNotMatch(source, /t\('settingsTab'\)/)
 
   // Both dialogs are the same component, and both are mounted from the page.
-  // The memory preview and the whole-file editor stack on top of settings, so
-  // the page owns four dialogs in one tree.
+  // The memory preview and the whole-file editor stack on top of settings,
+  // and the permanent-delete confirmation is a fifth layer in the same tree.
   assert.match(source, /function Modal\(props\)/)
-  assert.equal([...source.matchAll(/h\(Modal, \{/g)].length, 4)
+  assert.equal([...source.matchAll(/h\(Modal, \{/g)].length, 5)
   assert.match(source, /titleId: 'pj-new-project-title'/)
   assert.match(source, /titleId: 'pj-settings-title'/)
   assert.match(source, /titleId: 'pj-memory-preview-title'/)
   assert.match(source, /titleId: 'pj-memory-editor-title'/)
+  assert.match(source, /titleId: 'pj-delete-project-title'/)
 
   // Two dialogs can be open at once, so only the innermost layer answers Escape
   // and traps Tab: one Escape must close the preview, not the settings dialog
@@ -1958,17 +1959,17 @@ test('the header triggers are glyphs, and archive moved into the settings dialog
   assert.match(source, /concurrency: Number\(newProject\.concurrency\) \|\| 2/)
   assert.match(source, /const BLANK_PROJECT = \{ name: '', goal: '', workspace: '', concurrency: 2 \}/)
 
-  // Archive is the general group's last section: the threads section comes
-  // first, then the archive action, so the one irreversible control sits at the
-  // bottom of the group that owns every project setting.
+  // The general group's dangerous controls sit at the bottom: threads first,
+  // then the soft archive action, then the permanent project deletion action.
   const general = source.slice(
     source.indexOf('const renderGeneralSettings'),
     source.indexOf('const renderThreadsSection'),
   )
   assert.ok(
     general.indexOf('renderThreadsSection()') > 0 &&
-      general.indexOf('renderThreadsSection()') < general.indexOf('renderArchiveSection()'),
-    'the general group renders the threads section, then the archive section',
+      general.indexOf('renderThreadsSection()') < general.indexOf('renderArchiveSection()') &&
+      general.indexOf('renderArchiveSection()') < general.indexOf('renderDeleteProjectSection()'),
+    'the general group renders the threads section, then archive, then permanent deletion',
   )
   const archive = source.slice(
     source.indexOf('const renderArchiveSection'),
@@ -2013,8 +2014,14 @@ test('the header triggers are glyphs, and archive moved into the settings dialog
     assert.equal(typeof en[key], 'string', `EN is missing ${key}`)
     assert.equal(typeof zh[key], 'string', `ZH is missing ${key}`)
   }
-  assert.match(en.archiveWarning, /hides this project from the list/)
-  assert.match(zh.archiveWarning, /从列表中隐藏/)
+  // Archiving only sets a flag: the board still shows the Archived badge and
+  // keeps the data; worktree cleanup is best-effort.
+  assert.match(en.archiveWarning, /stays in the list with an Archived badge/)
+  assert.match(en.archiveWarning, /shared memory and sessions are kept/)
+  assert.match(en.archiveWarning, /best-effort basis/)
+  assert.match(zh.archiveWarning, /仍留在列表中并显示「已归档」标记/)
+  assert.match(zh.archiveWarning, /都会保留/)
+  assert.match(zh.archiveWarning, /尽力移除/)
   // The retired keys are gone from both dictionaries.
   for (const key of ['chatTab', 'settingsTab', 'refresh', 'dangerZone', 'execution', 'executionHint']) {
     assert.equal(en[key], undefined, `EN still carries ${key}`)
@@ -2046,7 +2053,7 @@ const SAMPLE_PROJECT = {
   id: 'p1',
   name: '示例项目',
   goal: '把项目页做成看板',
-  workspace: '/Users/wangding/dsh-projects',
+  workspace: '/Users/dev/dsh-projects',
   autonomy: 'manual',
   concurrency: 2,
   model: '',
@@ -2131,7 +2138,15 @@ const SAMPLE_MODELS = {
   presetsEnumerable: false,
 }
 
-function createPageHarness({ projects = [], detail = null, viewport = 0, memoryBodies = null } = {}) {
+function createPageHarness({
+  projects = [],
+  detail = null,
+  viewport = 0,
+  memoryBodies = null,
+  deleteFailure = null,
+  deleteCleanupWarning = null,
+  extraDetails = null,
+} = {}) {
   const slots = []
   const cleanups = []
   let cursor = 0
@@ -2260,6 +2275,9 @@ function createPageHarness({ projects = [], detail = null, viewport = 0, memoryB
   // leak into the next test through a shared object.
   if (detail) detail = { ...detail, project: { ...detail.project }, memory }
   if (detail) routes[`/projects/${detail.project.id}`] = detail
+  for (const [id, board] of Object.entries(extraDetails || {})) {
+    routes[`/projects/${id}`] = { ...board, project: { ...board.project } }
+  }
   /** The Host's body: a fresh JSON copy per response, never a shared object. */
   const reply = (payload) => ({ ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(payload)) })
   const notFound = (error = 'not_found') => ({ ok: false, status: 404, json: async () => ({ error }) })
@@ -2332,6 +2350,31 @@ function createPageHarness({ projects = [], detail = null, viewport = 0, memoryB
       if (projectRoute) {
         const board = routes[`/projects/${projectRoute[1]}`]
         if (!board) return notFound()
+        if (method === 'DELETE') {
+          // Permanent deletion: only the named board goes away, as the Host
+          // does. A test may inject a refusal to exercise the kept-open dialog.
+          if (deleteFailure && deleteFailure.error) {
+            return {
+              ok: false,
+              status: deleteFailure.status || 500,
+              json: async () => ({ error: deleteFailure.error || 'delete_failed' }),
+            }
+          }
+          if (!body || body.confirmName !== board.project.name) {
+            return {
+              ok: false,
+              status: 400,
+              json: async () => ({ error: 'confirmation_mismatch' }),
+            }
+          }
+          const index = projects.findIndex((entry) => entry.id === board.project.id)
+          if (index >= 0) projects.splice(index, 1)
+          delete routes[`/projects/${board.project.id}`]
+          const cleanup = deleteCleanupWarning
+            ? { complete: false, warning: deleteCleanupWarning }
+            : { complete: true, warning: '' }
+          return reply({ deleted: true, id: board.project.id, name: board.project.name, cleanup })
+        }
         Object.assign(board.project, body || {})
         return reply({ project: board.project })
       }
@@ -2536,8 +2579,8 @@ test('the settings panel is a nav rail with one group in the options column', as
   assert.equal(cells()[1].props['aria-current'], undefined)
 
   // General: the project name, the instructions, the workspace, the threads'
-  // defaults, and the archive action last. No memory row.
-  assert.deepEqual(titles(), ['项目', '项目指令', '工作区', '线程', '归档项目'])
+  // defaults, then archive and permanent deletion. No memory row.
+  assert.deepEqual(titles(), ['项目', '项目指令', '工作区', '线程', '归档项目', '删除项目'])
   assert.equal(page.byLabel('项目名称', options()).length, 1)
   assert.equal(page.byLabel('项目指令', options()).length, 1)
   assert.equal(page.byLabel('并发', options()).length, 1)
@@ -2546,13 +2589,16 @@ test('the settings panel is a nav rail with one group in the options column', as
   assert.equal(page.byLabel('思考程度', options()).length, 1)
   assert.equal(page.byClass('pj-memory-row', options()).length, 0)
 
-  // The archive action is the last section of the group: it follows the threads
-  // section and closes the options column.
+  // Archive and permanent deletion are the two dangerous sections at the tail:
+  // archive first (soft), deletion last (irreversible).
   const sections = page.byClass('pj-section', options())
-  assert.equal(sections.length, 5, 'five sections in the general group')
-  const last = sections[sections.length - 1]
-  assert.equal(page.textOf(page.byClass('pj-section-title', last)[0]), '归档项目')
-  assert.equal(page.byText('归档', last).length, 1, 'the archive action closes the group')
+  assert.equal(sections.length, 6, 'six sections in the general group')
+  const archive = sections[sections.length - 2]
+  const deletion = sections[sections.length - 1]
+  assert.equal(page.textOf(page.byClass('pj-section-title', archive)[0]), '归档项目')
+  assert.equal(page.byText('归档', archive).length, 1, 'the archive action follows the threads section')
+  assert.equal(page.textOf(page.byClass('pj-section-title', deletion)[0]), '删除项目')
+  assert.equal(page.byText('永久删除项目…', deletion).length, 1, 'permanent deletion closes the group')
 
   // The threads section owns four fields, in this order: the concurrency cap,
   // the model, the effort, and the per-task worktree switch. The cap is no
@@ -2958,7 +3004,7 @@ test('an empty memory shows the hint instead of a list', async (t) => {
   assert.match(page.textOf(page.byClass('pj-memory-tally', options)[0]), /0 个文件/)
 })
 
-test('the archive section closes the general group and keeps the two-press confirmation', async (t) => {
+test('the archive section keeps its two-press confirmation before the delete-project section', async (t) => {
   const page = await mountPage({
     projects: [{ ...SAMPLE_PROJECT }],
     detail: { project: SAMPLE_PROJECT, memory: SAMPLE_MEMORY },
@@ -2968,14 +3014,15 @@ test('the archive section closes the general group and keeps the two-press confi
   page.click(page.byLabel('设置')[0])
   const options = () => page.byClass('pj-settings-options')[0]
   // The archive action is in the general group — no group switch needed — and
-  // it is the last section of that group.
+  // sits just before the permanent-delete section.
   const sections = page.byClass('pj-section', options())
-  const last = sections[sections.length - 1]
-  assert.equal(page.textOf(page.byClass('pj-section-title', last)[0]), '归档项目')
+  const archive = sections[sections.length - 2]
+  assert.equal(page.textOf(page.byClass('pj-section-title', archive)[0]), '归档项目')
   assert.equal(page.byText('归档', options()).length, 1, 'the general group owns the archive action')
-  assert.equal(page.byText('归档', last).length, 1, 'the archive action is the last section')
+  assert.equal(page.byText('归档', archive).length, 1, 'the archive action precedes permanent deletion')
 
   page.click(page.byText('归档', options())[0])
+  await page.settle()
   assert.equal(page.byText('确认归档', options()).length, 1, 'the first press only arms it')
   assert.equal(page.byText('取消', options()).length, 1)
   page.click(page.byText('取消', options())[0])
@@ -2983,6 +3030,7 @@ test('the archive section closes the general group and keeps the two-press confi
 
   // Leaving the group disarms the confirmation, so coming back starts over.
   page.click(page.byText('归档', options())[0])
+  await page.settle()
   page.click(page.byClass('pj-settings-nav-cell')[1])
   page.click(page.byClass('pj-settings-nav-cell')[0])
   assert.equal(page.byText('确认归档', options()).length, 0)
@@ -3019,7 +3067,7 @@ test('the settings dialog is the Host settings panel, and Escape closes one leve
 
   // Two groups, each rendered by its own function. The threads' defaults and
   // the archive action are sections inside the general group, not groups.
-  for (const name of ['renderGeneralSettings', 'renderThreadsSection', 'renderArchiveSection', 'renderMemorySettings']) {
+  for (const name of ['renderGeneralSettings', 'renderThreadsSection', 'renderArchiveSection', 'renderDeleteProjectSection', 'renderMemorySettings']) {
     assert.match(source, new RegExp(`const ${name} = \\(\\) =>`))
   }
   assert.doesNotMatch(source, /renderExecutionSettings|renderDangerSettings/)
@@ -3036,9 +3084,9 @@ test('the settings dialog is the Host settings panel, and Escape closes one leve
   assert.match(nav, /h\(MemoryIcon, \{ size: 16 \}\)/)
   assert.doesNotMatch(source, /PlayIcon/)
 
-  // One dialog, four layers: the settings panel, the preview and the editor
-  // still stack on top of it.
-  assert.equal([...source.matchAll(/h\(Modal, \{/g)].length, 4)
+  // The settings panel, the preview and the editor still stack on top of it,
+  // and the permanent-delete confirmation is a fifth dialog layer.
+  assert.equal([...source.matchAll(/h\(Modal, \{/g)].length, 5)
   assert.match(source, /titleId: 'pj-settings-title'/)
 
   // The memory group reads the Host's per-file payload: `memory.files` for the
@@ -3987,8 +4035,8 @@ test('the worktree surfaces read the Host fields and stay on theme tokens', () =
     assert.doesNotMatch(found[0], /#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/, `literal colour in ${rule}`)
   }
 
-  // Both dictionaries carry the new copy, and the archive warning now says the
-  // worktrees go with the project.
+  // Both dictionaries carry the worktree copy, and the archive warning states
+  // that cleanup is best-effort while the project data stays.
   const { dictionaries } = applyWithFakes()
   const { en, zh } = dictionaries[0].dicts
   for (const key of [
@@ -4005,8 +4053,8 @@ test('the worktree surfaces read the Host fields and stay on theme tokens', () =
   }
   assert.match(zh.worktreeIsolationHint, /\.gitignore/)
   assert.match(en.worktreeIsolationHint, /git repository/)
-  assert.match(zh.archiveWarning, /worktree 会被删除/)
-  assert.match(en.archiveWarning, /Worktrees created for its tasks are removed/)
+  assert.match(zh.archiveWarning, /worktree 会尽力移除/)
+  assert.match(en.archiveWarning, /Worktrees created for its tasks are removed on a best-effort basis/)
 })
 
 // ---------------------------------------------------------------------------
@@ -4059,12 +4107,35 @@ function createSessions() {
   return sessions
 }
 
+/**
+ * Stand-in for the `uiWorkspace` session archive used by orphan cleanup.
+ * `beforeArchive` runs inside the call after it is recorded, so tests can
+ * assert that releasing and rolling back happened first.
+ */
+function createUiWorkspaceArchive() {
+  const calls = []
+  const workspace = {
+    calls,
+    /** When set, `archiveSession` rejects with it. */
+    failArchive: null,
+    /** Runs inside `archiveSession` once the arguments are known. */
+    beforeArchive: null,
+    async archiveSession(sessionId, options) {
+      if (workspace.beforeArchive) workspace.beforeArchive(sessionId, options)
+      calls.push({ sessionId, options })
+      if (workspace.failArchive) throw workspace.failArchive
+    },
+  }
+  return workspace
+}
+
 test('starting the coordinator binds the Session before the board message and sends no rules', async (t) => {
   const sessions = createSessions()
+  const uiWorkspace = createUiWorkspaceArchive()
   const page = await mountPage({
     projects: [{ ...SAMPLE_PROJECT }],
     detail: { project: { ...SAMPLE_PROJECT }, memory: SAMPLE_MEMORY },
-    services: { sessions },
+    services: { sessions, uiWorkspace },
   })
   t.after(() => page.unmount())
 
@@ -4115,17 +4186,19 @@ test('starting the coordinator binds the Session before the board message and se
     false,
   )
   assert.equal(page.textOf(page.byClass('pj-notice')[0]), '协调者会话已启动。')
+  assert.deepEqual(uiWorkspace.calls, [], 'a started coordinator is never archived')
 })
 
 test('opening an existing coordinator sends nothing and rewrites nothing', async (t) => {
   const sessions = createSessions()
+  const uiWorkspace = createUiWorkspaceArchive()
   const page = await mountPage({
     projects: [{ ...SAMPLE_PROJECT }],
     detail: {
       project: { ...SAMPLE_PROJECT, coordinatorSessionId: 'sess-1' },
       memory: SAMPLE_MEMORY,
     },
-    services: { sessions },
+    services: { sessions, uiWorkspace },
   })
   t.after(() => page.unmount())
 
@@ -4138,6 +4211,7 @@ test('opening an existing coordinator sends nothing and rewrites nothing', async
   assert.deepEqual(sessions.calls.filter((call) => call.kind === 'prompt'), [])
   assert.equal(page.requests.filter((request) => request.method === 'PATCH').length, 0)
   assert.equal(page.byText('启动协调者').length, 0, 'the conversation is open, not the start button')
+  assert.deepEqual(uiWorkspace.calls, [], 'an existing coordinator is never archived')
 })
 
 test('a retired coordinator locale is ignored instead of rewritten', async (t) => {
@@ -4182,4 +4256,1092 @@ test('a rejected board message unbinds the Session so the next start retries', a
   assert.ok(unbind, 'the failed Session is unbound')
   assert.equal(page.textOf(page.byClass('pj-error')[0]), '出错了: session is archived')
   assert.equal(page.byText('启动协调者').length, 1, 'the start button is the retry path')
+})
+
+// ---------------------------------------------------------------------------
+// Conversation compatibility with the installed client runtime
+//
+// The Conversation UI only folds/follows a Session while its owner retains the
+// `conversation` facet, and the shared content factory requires the owner's
+// workspace-selection handler. Regression tests pin both contracts on every
+// retention path and on the embedded slot's injection.
+
+test('starting the coordinator retains the new Session with the conversation facet', async (t) => {
+  const sessions = createSessions()
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: { ...SAMPLE_PROJECT }, memory: SAMPLE_MEMORY },
+    services: { sessions },
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byText('启动协调者')[0])
+  await page.settle()
+
+  const retained = sessions.calls.filter((call) => call.kind === 'retain')
+  assert.ok(retained.length > 0, 'the new coordinator Session is retained')
+  for (const call of retained) {
+    assert.equal(call.sessionId, 'sess-new')
+    assert.deepEqual(call.options, { source: 'projects', facets: { conversation: true } })
+  }
+})
+
+test('an existing coordinator Session is retained with the conversation facet', async (t) => {
+  const sessions = createSessions()
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: {
+      project: { ...SAMPLE_PROJECT, coordinatorSessionId: 'sess-1' },
+      memory: SAMPLE_MEMORY,
+    },
+    services: { sessions },
+  })
+  t.after(() => page.unmount())
+
+  const retained = sessions.calls.filter((call) => call.kind === 'retain')
+  assert.ok(retained.length > 0, 'the existing coordinator Session is retained')
+  for (const call of retained) {
+    assert.equal(call.sessionId, 'sess-1')
+    assert.deepEqual(call.options, { source: 'projects', facets: { conversation: true } })
+  }
+})
+
+test('a worker conversation retains its parent/child address with the conversation facet', async (t) => {
+  const project = {
+    ...SAMPLE_PROJECT,
+    coordinatorSessionId: 'sess-parent',
+    tasks: [
+      {
+        id: 't1',
+        title: '实现任务',
+        brief: '做一件事',
+        output: '',
+        status: 'running',
+        childSessionId: 'sess-child',
+      },
+    ],
+  }
+  const sessions = createSessions()
+  const page = await mountPage({
+    projects: [{ ...project }],
+    detail: { project, memory: SAMPLE_MEMORY },
+    services: { sessions },
+  })
+  t.after(() => page.unmount())
+
+  const before = sessions.calls.length
+  page.click(page.byClass('pj-task-row')[0])
+  await page.settle()
+
+  const retained = sessions.calls.slice(before).filter((call) => call.kind === 'retain')
+  assert.equal(retained.length, 1)
+  assert.deepEqual(retained[0].sessionId, {
+    parentSessionId: 'sess-parent',
+    childSessionId: 'sess-child',
+    mode: 'continuable',
+  })
+  assert.deepEqual(retained[0].options, { source: 'projects', facets: { conversation: true } })
+})
+
+test('a stale worker address falls back to the plain Session and keeps the conversation facet', async (t) => {
+  const project = {
+    ...SAMPLE_PROJECT,
+    coordinatorSessionId: 'sess-parent',
+    tasks: [
+      {
+        id: 't1',
+        title: '实现任务',
+        brief: '做一件事',
+        output: '',
+        status: 'running',
+        childSessionId: 'sess-child',
+      },
+    ],
+  }
+  const sessions = createSessions()
+  const retain = sessions.retain
+  let rejectedAddresses = 0
+  sessions.retain = function (target, options) {
+    if (target && typeof target === 'object') {
+      rejectedAddresses += 1
+      throw new Error('stale address')
+    }
+    return retain.call(this, target, options)
+  }
+  const page = await mountPage({
+    projects: [{ ...project }],
+    detail: { project, memory: SAMPLE_MEMORY },
+    services: { sessions },
+  })
+  t.after(() => page.unmount())
+
+  const before = sessions.calls.length
+  page.click(page.byClass('pj-task-row')[0])
+  await page.settle()
+
+  assert.equal(rejectedAddresses, 1, 'the address form was attempted once')
+  const retained = sessions.calls.slice(before).filter((call) => call.kind === 'retain')
+  assert.equal(retained.length, 1)
+  assert.equal(retained[0].sessionId, 'sess-child')
+  assert.deepEqual(retained[0].options, { source: 'projects', facets: { conversation: true } })
+})
+
+test('the embedded conversation slot injects a workspace picker that delegates to uiWorkspace', async () => {
+  const calls = []
+  let failure = null
+  const uiWorkspace = {
+    openWorkspace(workspaceId, beforeOpen) {
+      calls.push({ workspaceId, beforeOpen })
+      return failure ? Promise.reject(failure) : Promise.resolve()
+    },
+  }
+  const { registrations } = applyWithFakes({ services: { uiWorkspace } })
+  const conversation = registrations.find((entry) => entry.options.name === 'projects.conversation')
+  assert.ok(conversation)
+  assert.equal(typeof conversation.options.inject, 'function')
+  const injected = conversation.options.inject()
+  assert.equal(typeof injected.onWorkspaceSelected, 'function')
+
+  const adopt = () => {}
+  const pending = injected.onWorkspaceSelected('ws-1', adopt)
+  assert.equal(typeof pending.then, 'function')
+  await pending
+  assert.deepEqual(calls, [{ workspaceId: 'ws-1', beforeOpen: adopt }])
+
+  failure = new Error('workspace pick failed')
+  await assert.rejects(
+    injected.onWorkspaceSelected('ws-2', adopt),
+    (error) => error === failure,
+    'failures stay rejections so the Conversation reports them',
+  )
+})
+
+test('the injected workspace picker rejects asynchronously when uiWorkspace is missing', async () => {
+  const { registrations } = applyWithFakes()
+  const conversation = registrations.find((entry) => entry.options.name === 'projects.conversation')
+  assert.equal(typeof conversation.options.inject, 'function')
+  let pending
+  assert.doesNotThrow(() => {
+    pending = conversation.options.inject().onWorkspaceSelected('ws-1', () => {})
+  }, 'the picker never throws synchronously into onPick')
+  assert.equal(typeof pending.then, 'function')
+  await assert.rejects(pending, /无法使用会话服务/)
+})
+
+test('the embedded Conversation hands the injected workspace handler to the content factory', async (t) => {
+  const { registrations } = applyWithFakes({ services: { uiWorkspace: { openWorkspace: async () => {} } } })
+  const conversation = registrations.find((entry) => entry.options.name === 'projects.conversation')
+  const injected = conversation.options.inject()
+  const calls = []
+  const page = createPageHarness()
+  t.after(() => page.unmount())
+
+  page.mount({
+    type: conversation.component,
+    props: {
+      ...injected,
+      useSession: (select) => select({ blank: true, awaitingFirstTurn: false, running: false, openState: 'open' }),
+      useConversation: (select) => select({ activeTargets: new Set() }),
+      useSessions: (select) => select({ byId: { 'sess-1': { blank: true } } }),
+      renderFactorySlot: (name, props, options) => {
+        calls.push({ name, props, options })
+        return { type: 'factory-outlet', props: {} }
+      },
+    },
+  })
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].name, 'conversation.content')
+  assert.equal(calls[0].props.variant, 'embedded')
+  assert.equal(calls[0].props.phase, 'hero')
+  assert.equal(calls[0].props.hero, true)
+  assert.equal(calls[0].props.onWorkspaceSelected, injected.onWorkspaceSelected)
+  assert.equal(typeof calls[0].options.slots.views, 'function')
+})
+
+// ---------------------------------------------------------------------------
+// Lifecycle, stale-response and unsaved-work regressions
+
+test('a late detail response for an earlier selection cannot replace the selected project', async (t) => {
+  const first = { ...SAMPLE_PROJECT, id: 'p1', name: '第一项目', goal: '第一个项目目标', tasks: [] }
+  const second = { ...SAMPLE_PROJECT, id: 'p2', name: '第二项目', goal: '第二个项目目标', tasks: [] }
+  const { registrations } = applyWithFakes()
+  const main = registrations.find((entry) => entry.options.name === 'main')
+  const page = createPageHarness({
+    projects: [{ ...first }, { ...second }],
+    detail: { project: first, memory: SAMPLE_MEMORY },
+  })
+  const baseFetch = globalThis.fetch
+  let releaseSecond
+  let secondRequests = 0
+  const gate = new Promise((resolve) => {
+    releaseSecond = resolve
+  })
+  globalThis.fetch = async (url, init) => {
+    const path = String(url).replace('/projects-api', '')
+    const method = (init && init.method) || 'GET'
+    if (path === '/projects/p2' && method === 'GET') {
+      secondRequests += 1
+      await gate
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          project: JSON.parse(JSON.stringify(second)),
+          memory: JSON.parse(JSON.stringify(SAMPLE_MEMORY)),
+        }),
+      }
+    }
+    return baseFetch(url, init)
+  }
+  t.after(() => page.unmount())
+  page.mount(main.component({}))
+  await page.settle()
+
+  const item = (name) => page.byClass('pj-list-item').find((node) => page.textOf(node).includes(name))
+  const title = () => page.textOf(page.byClass('pj-title')[0])
+  assert.equal(title(), '第一项目')
+  page.click(item('第二项目'))
+  await page.settle()
+  assert.equal(secondRequests, 1, 'the second project detail request is still in flight')
+  page.click(item('第一项目'))
+  await page.settle()
+  assert.equal(title(), '第一项目', 'the newer selection wins while the older request is pending')
+
+  releaseSecond()
+  await page.settle()
+  assert.equal(title(), '第一项目', 'the late response for the earlier selection is dropped')
+  assert.equal(page.byClass('pj-list-item').some((node) => node.props.className.includes('pj-active') && page.textOf(node).includes('第一项目')), true)
+})
+
+test('the embedded conversation fallback follows the active locale', () => {
+  for (const [locale, expected] of [
+    ['zh', '对话界面暂时不可用。'],
+    ['en', 'The conversation surface is unavailable.'],
+  ]) {
+    const { registrations } = applyWithFakes({ locale })
+    const conversation = registrations.find((entry) => entry.options.name === 'projects.conversation')
+    const injected = conversation.options.inject()
+    const page = createPageHarness()
+    try {
+      page.mount({ type: conversation.component, props: { ...injected } })
+      const fallback = page.byClass('pj-empty')[0]
+      assert.ok(fallback, 'the missing runtime renders its fallback')
+      assert.equal(page.textOf(fallback), expected)
+    } finally {
+      page.unmount()
+    }
+  }
+})
+
+test('the conversation boundary resets for a new session and both call sites key it', () => {
+  const source = readFileSync(new URL('../client/index.js', import.meta.url), 'utf8')
+  assert.match(source, /componentDidUpdate\(previousProps\)[\s\S]{0,450}previousProps\.sessionId !== this\.props\.sessionId[\s\S]{0,160}setState\(\{ failed: false \}\)/)
+  assert.match(source, /key: execTarget\.sessionId,\s*sessionId: execTarget\.sessionId,/)
+  assert.match(source, /key: thread\.sessionId,\s*sessionId: thread\.sessionId,/)
+  assert.match(source, /\(props\) => h\(EmbeddedConversation, \{ \.\.\.props, translate \}\)/)
+})
+
+test('closing dirty project instructions asks before throwing the edit away', async (t) => {
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: SAMPLE_PROJECT, memory: SAMPLE_MEMORY },
+  })
+  t.after(() => page.unmount())
+  const previousConfirm = globalThis.window.confirm
+  t.after(() => {
+    if (previousConfirm === undefined) delete globalThis.window.confirm
+    else globalThis.window.confirm = previousConfirm
+  })
+  const prompts = []
+  let answer = false
+  globalThis.window.confirm = (message) => {
+    prompts.push(message)
+    return answer
+  }
+
+  page.click(page.byLabel('设置')[0])
+  await page.settle()
+  const settings = () => page.byClass('pj-modal-dialog')[0]
+  const instructions = page.byLabel('项目指令', settings())[0]
+  assert.equal(instructions.props.value, SAMPLE_PROJECT.goal)
+  instructions.props.onChange({ target: { value: '还没有保存的新指令' } })
+  page.click(page.byClass('pj-modal-close', settings())[0])
+
+  assert.deepEqual(prompts, ['放弃未保存的修改并关闭？'])
+  assert.equal(page.byClass('pj-modal-dialog').length, 1, 'a refused confirmation keeps the settings dialog open')
+  assert.equal(page.byLabel('项目指令', settings())[0].props.value, '还没有保存的新指令', 'the draft survives')
+
+  answer = true
+  page.click(page.byClass('pj-modal-close', settings())[0])
+  assert.equal(prompts.length, 2)
+  assert.equal(page.byClass('pj-modal-dialog').length, 0, 'confirming discards the draft and closes the dialog')
+})
+
+test('leaving a dirty memory editor asks first, and discarding clears the draft', async (t) => {
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: SAMPLE_PROJECT, memory: SAMPLE_MEMORY },
+  })
+  t.after(() => page.unmount())
+  const previousConfirm = globalThis.window.confirm
+  t.after(() => {
+    if (previousConfirm === undefined) delete globalThis.window.confirm
+    else globalThis.window.confirm = previousConfirm
+  })
+  const prompts = []
+  let answer = false
+  globalThis.window.confirm = (message) => {
+    prompts.push(message)
+    return answer
+  }
+
+  page.click(page.byLabel('设置')[0])
+  await page.settle()
+  page.click(page.byClass('pj-settings-nav-cell')[1])
+  const options = () => page.byClass('pj-settings-options')[0]
+  page.click(page.byClass('pj-memory-open', page.byClass('pj-memory-row', options())[2])[0])
+  await page.settle()
+  page.click(page.byLabel('编辑文件 known-pitfalls', page.byClass('pj-modal-dialog')[1])[0])
+  await page.settle()
+  const editor = () => page.byClass('pj-modal-dialog')[1]
+  const changed = SAMPLE_MEMORY_TEXTS['known-pitfalls'] + '\n- 草稿还没有保存'
+  page.byTag('textarea', editor())[0].props.onChange({ target: { value: changed } })
+  assert.equal(page.byClass('pj-modal-dialog').length, 2)
+
+  page.click(page.byClass('pj-modal-close', editor())[0])
+  assert.equal(prompts.length, 1, 'closing the dirty editor asks')
+  assert.equal(page.byClass('pj-modal-dialog').length, 2)
+  assert.equal(page.byTag('textarea', editor())[0].props.value, changed)
+
+  page.click(page.byClass('pj-settings-nav-cell')[0])
+  assert.equal(prompts.length, 2, 'switching groups while dirty asks too')
+  assert.equal(page.byClass('pj-modal-dialog').length, 2)
+  assert.equal(page.byTag('textarea', editor())[0].props.value, changed)
+
+  answer = true
+  page.click(page.byClass('pj-modal-close', editor())[0])
+  assert.equal(prompts.length, 3)
+  assert.equal(page.byClass('pj-modal-dialog').length, 1, 'the editor closes after the discard is confirmed')
+  assert.equal(page.byClass('pj-memory-row').length, 3, 'the memory group stays open behind it')
+
+  page.click(page.byClass('pj-settings-nav-cell')[0])
+  assert.equal(prompts.length, 3, 'the discarded draft leaves nothing dirty')
+  assert.ok(page.byLabel('项目指令', page.byClass('pj-modal-dialog')[0])[0], 'the general group is reachable without another prompt')
+})
+
+test('a stale saved coordinator is released and replaced only when the user starts one', async (t) => {
+  const sessions = createSessions()
+  const uiWorkspace = createUiWorkspaceArchive()
+  const retain = sessions.retain.bind(sessions)
+  sessions.retain = (sessionId, options) => {
+    const reference = retain(sessionId, options)
+    if (sessionId === 'sess-gone') {
+      return { ...reference, ready: Promise.reject(new Error('saved session is gone')) }
+    }
+    return reference
+  }
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: {
+      project: { ...SAMPLE_PROJECT, coordinatorSessionId: 'sess-gone' },
+      memory: SAMPLE_MEMORY,
+    },
+    services: { sessions, uiWorkspace },
+  })
+  t.after(() => page.unmount())
+  await page.settle()
+
+  const releases = () => sessions.calls.filter((call) => call.kind === 'release').map((call) => call.sessionId)
+  assert.deepEqual(releases(), ['sess-gone'], 'the failed retention is released when auto-open gives up')
+  assert.equal(sessions.calls.filter((call) => call.kind === 'create').length, 0, 'auto-open never creates a Session')
+  assert.equal(sessions.calls.filter((call) => call.kind === 'prompt').length, 0)
+  assert.equal(page.requests.filter((request) => request.method === 'PATCH').length, 0)
+  assert.equal(page.byText('启动协调者').length, 1, 'the stale coordinator leaves the explicit start path')
+
+  page.click(page.byText('启动协调者')[0])
+  await page.settle()
+  assert.equal(sessions.calls.filter((call) => call.kind === 'create').length, 1)
+  assert.deepEqual(releases(), ['sess-gone', 'sess-gone'], 'the failed attempt is released again before the fresh Session is retained')
+  assert.deepEqual(page.requests.filter((request) => request.method === 'PATCH').map((request) => request.body), [
+    { coordinatorSessionId: 'sess-new' },
+  ])
+  const prompts = sessions.calls.filter((call) => call.kind === 'prompt')
+  assert.equal(prompts.length, 1)
+  assert.equal(prompts[0].sessionId, 'sess-new')
+  assert.equal(page.textOf(page.byClass('pj-notice')[0]), '协调者会话已启动。')
+  assert.deepEqual(uiWorkspace.calls, [], 'neither the stale Session nor the started replacement is archived')
+})
+
+test('a rejected first board message releases and archives only the new Session after restoring the old binding', async (t) => {
+  const sessions = createSessions()
+  const uiWorkspace = createUiWorkspaceArchive()
+  sessions.failPrompt = { ok: false, error: { message: 'session is archived' } }
+  const retain = sessions.retain.bind(sessions)
+  sessions.retain = (sessionId, options) => {
+    const reference = retain(sessionId, options)
+    if (sessionId === 'sess-old') {
+      return { ...reference, ready: Promise.reject(new Error('saved session is gone')) }
+    }
+    return reference
+  }
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: {
+      project: { ...SAMPLE_PROJECT, coordinatorSessionId: 'sess-old' },
+      memory: SAMPLE_MEMORY,
+    },
+    services: { sessions, uiWorkspace },
+  })
+  t.after(() => page.unmount())
+  await page.settle()
+  let beforeArchive = null
+  uiWorkspace.beforeArchive = () => {
+    beforeArchive = {
+      releases: sessions.calls.filter((call) => call.kind === 'release').map((call) => call.sessionId),
+      patches: page.requests.filter((request) => request.method === 'PATCH').map((request) => request.body),
+    }
+  }
+
+  page.click(page.byText('启动协调者')[0])
+  await page.settle()
+
+  assert.equal(sessions.calls.filter((call) => call.kind === 'create').length, 1)
+  const prompts = sessions.calls.filter((call) => call.kind === 'prompt')
+  assert.equal(prompts.length, 1)
+  assert.equal(prompts[0].sessionId, 'sess-new')
+  assert.deepEqual(
+    sessions.calls.filter((call) => call.kind === 'release').map((call) => call.sessionId),
+    ['sess-old', 'sess-old', 'sess-new'],
+    'both stale attempts and the newly retained Session are released',
+  )
+  const patchBodies = page.requests.filter((request) => request.method === 'PATCH').map((request) => request.body)
+  assert.deepEqual(patchBodies, [
+    { coordinatorSessionId: 'sess-new' },
+    { coordinatorSessionId: 'sess-old' },
+  ])
+  assert.deepEqual(uiWorkspace.calls, [
+    { sessionId: 'sess-new', options: { stopActivity: true } },
+  ], 'only the fresh undelivered Session is archived; the old id is left alone')
+  assert.deepEqual(beforeArchive, {
+    releases: ['sess-old', 'sess-old', 'sess-new'],
+    patches: [{ coordinatorSessionId: 'sess-new' }, { coordinatorSessionId: 'sess-old' }],
+  }, 'the reference is released and the old binding is restored before archiving')
+  assert.equal(page.textOf(page.byClass('pj-error')[0]), '出错了: session is archived')
+  assert.equal(page.byText('启动协调者').length, 1, 'the failed start can be retried')
+})
+
+test('a fresh coordinator whose retention fails is released before the binding is written and archived even if archiving rejects', async (t) => {
+  const sessions = createSessions()
+  const uiWorkspace = createUiWorkspaceArchive()
+  uiWorkspace.failArchive = new Error('archive failed')
+  let releasedBeforeArchive = null
+  uiWorkspace.beforeArchive = () => {
+    releasedBeforeArchive = sessions.calls.filter((call) => call.kind === 'release').map((call) => call.sessionId)
+  }
+  const retain = sessions.retain.bind(sessions)
+  sessions.retain = (sessionId, options) => {
+    const reference = retain(sessionId, options)
+    if (sessionId === 'sess-new') {
+      return { ...reference, ready: Promise.reject(new Error('retain failed')) }
+    }
+    return reference
+  }
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: { ...SAMPLE_PROJECT }, memory: SAMPLE_MEMORY },
+    services: { sessions, uiWorkspace },
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byText('启动协调者')[0])
+  await page.settle()
+
+  assert.equal(sessions.calls.filter((call) => call.kind === 'create').length, 1)
+  assert.equal(sessions.calls.filter((call) => call.kind === 'retain').length, 1)
+  assert.deepEqual(
+    sessions.calls.filter((call) => call.kind === 'release').map((call) => call.sessionId),
+    ['sess-new'],
+  )
+  assert.equal(page.requests.filter((request) => request.method === 'PATCH').length, 0)
+  assert.equal(sessions.calls.filter((call) => call.kind === 'prompt').length, 0)
+  assert.deepEqual(releasedBeforeArchive, ['sess-new'])
+  assert.deepEqual(uiWorkspace.calls, [{ sessionId: 'sess-new', options: { stopActivity: true } }])
+  assert.equal(page.textOf(page.byClass('pj-error')[0]), '出错了: retain failed', 'the archive failure never replaces the original error')
+  assert.equal(page.byText('启动协调者').length, 1)
+})
+
+test('a newly created coordinator is archived when retaining it throws synchronously', async (t) => {
+  const sessions = createSessions()
+  const uiWorkspace = createUiWorkspaceArchive()
+  sessions.retain = () => {
+    throw new Error('retain threw')
+  }
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: { ...SAMPLE_PROJECT }, memory: SAMPLE_MEMORY },
+    services: { sessions, uiWorkspace },
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byText('启动协调者')[0])
+  await page.settle()
+
+  assert.equal(sessions.calls.filter((call) => call.kind === 'create').length, 1)
+  assert.equal(sessions.calls.filter((call) => call.kind === 'release').length, 0, 'there is no reference to release when retain threw')
+  assert.equal(page.requests.filter((request) => request.method === 'PATCH').length, 0)
+  assert.equal(sessions.calls.filter((call) => call.kind === 'prompt').length, 0)
+  assert.deepEqual(uiWorkspace.calls, [{ sessionId: 'sess-new', options: { stopActivity: true } }])
+  assert.equal(page.textOf(page.byClass('pj-error')[0]), '出错了: retain threw')
+  assert.equal(page.byText('启动协调者').length, 1)
+})
+
+test('a coordinator start failure stays reported when uiWorkspace cannot archive the orphan', async (t) => {
+  const sessions = createSessions()
+  const uiWorkspace = {}
+  const retain = sessions.retain.bind(sessions)
+  sessions.retain = (sessionId, options) => {
+    const reference = retain(sessionId, options)
+    if (sessionId === 'sess-new') {
+      return { ...reference, ready: Promise.reject(new Error('retain failed')) }
+    }
+    return reference
+  }
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: { ...SAMPLE_PROJECT }, memory: SAMPLE_MEMORY },
+    services: { sessions, uiWorkspace },
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byText('启动协调者')[0])
+  await page.settle()
+
+  assert.deepEqual(
+    sessions.calls.filter((call) => call.kind === 'release').map((call) => call.sessionId),
+    ['sess-new'],
+  )
+  assert.equal(page.textOf(page.byClass('pj-error')[0]), '出错了: retain failed')
+  assert.equal(page.byText('启动协调者').length, 1)
+})
+
+test('starting the coordinator checks retain before creating a Session', async (t) => {
+  const sessions = createSessions()
+  sessions.retain = undefined
+  const uiWorkspace = createUiWorkspaceArchive()
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: { ...SAMPLE_PROJECT }, memory: SAMPLE_MEMORY },
+    services: { sessions, uiWorkspace },
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byText('启动协调者')[0])
+  await page.settle()
+
+  assert.equal(sessions.calls.filter((call) => call.kind === 'create').length, 0, 'no orphan is created when retention is unavailable')
+  assert.equal(page.requests.filter((request) => request.method === 'PATCH').length, 0)
+  assert.deepEqual(uiWorkspace.calls, [])
+  assert.equal(page.textOf(page.byClass('pj-error')[0]), '出错了: 这个页面无法使用会话服务。')
+  assert.equal(page.byText('启动协调者').length, 1)
+})
+
+test('a late memory preview response cannot overwrite the same file reopened later', async (t) => {
+  const { registrations } = applyWithFakes()
+  const main = registrations.find((entry) => entry.options.name === 'main')
+  const page = createPageHarness({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: SAMPLE_PROJECT, memory: SAMPLE_MEMORY },
+  })
+  const baseFetch = globalThis.fetch
+  const firstReply = {
+    name: 'known-pitfalls',
+    description: '不要碰 host/index.js',
+    type: 'reference',
+    modified: '2026-11-16T10:00:00.000Z',
+    size: 16,
+    text: 'FIRST stale body',
+    archived: false,
+    stale: false,
+  }
+  const secondReply = { ...firstReply, size: 16, text: 'SECOND fresh body' }
+  let releaseFirst
+  let hits = 0
+  const firstGate = new Promise((resolve) => {
+    releaseFirst = resolve
+  })
+  globalThis.fetch = async (url, init) => {
+    const path = String(url).replace('/projects-api', '')
+    const method = (init && init.method) || 'GET'
+    if (path === '/projects/p1/memory/known-pitfalls' && method === 'GET') {
+      hits += 1
+      if (hits === 1) {
+        await firstGate
+        return { ok: true, status: 200, json: async () => ({ ...firstReply }) }
+      }
+      return { ok: true, status: 200, json: async () => ({ ...secondReply }) }
+    }
+    return baseFetch(url, init)
+  }
+  t.after(() => page.unmount())
+  page.mount(main.component({}))
+  await page.settle()
+
+  page.click(page.byLabel('设置')[0])
+  page.click(page.byClass('pj-settings-nav-cell')[1])
+  const rows = () => page.byClass('pj-memory-row', page.byClass('pj-settings-options')[0])
+  page.click(page.byClass('pj-memory-open', rows()[2])[0])
+  await page.settle()
+  assert.equal(hits, 1)
+  assert.equal(page.byClass('pj-memory-body').length, 0, 'the first preview is still loading')
+
+  page.click(page.byClass('pj-modal-close', page.byClass('pj-modal-dialog')[1])[0])
+  page.click(page.byClass('pj-memory-open', rows()[2])[0])
+  await page.settle()
+  assert.equal(hits, 2)
+  assert.equal(page.textOf(page.byClass('pj-memory-body')[0]), 'SECOND fresh body')
+
+  releaseFirst()
+  await page.settle()
+  assert.equal(hits, 2)
+  assert.equal(page.textOf(page.byClass('pj-memory-body')[0]), 'SECOND fresh body', 'the late first response is ignored')
+  assert.equal(page.byClass('pj-memory-error').length, 0)
+})
+
+test('an old delete-confirmation expiry cannot disarm a confirmation armed later', async (t) => {
+  const project = {
+    ...SAMPLE_PROJECT,
+    tasks: [{ id: 't1', title: '写测试', brief: '', output: '', status: 'review' }],
+  }
+  const page = await mountPage({
+    projects: [project],
+    detail: { project, memory: SAMPLE_MEMORY },
+  })
+  t.after(() => page.unmount())
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  let nextTimer = 1
+  const timers = new Map()
+  globalThis.setTimeout = (fn, delay, ...args) => {
+    const id = nextTimer++
+    timers.set(id, { fn, delay, args, canceled: false })
+    return id
+  }
+  globalThis.clearTimeout = (id) => {
+    const timer = timers.get(id)
+    if (!timer) return realClearTimeout(id)
+    timer.canceled = true
+  }
+  t.after(() => {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+  })
+  const openMenu = () => {
+    page.byClass('pj-task-row')[0].props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 8, clientY: 8 })
+  }
+  const confirmation = () => page.byLabel('只删任务', page.byClass('pj-menu')[0]).length
+
+  openMenu()
+  page.click(page.byText('删除', page.byClass('pj-menu')[0])[0])
+  assert.equal(timers.size, 1)
+  const first = [...timers.values()][0]
+  assert.equal(first.delay, 3000)
+  assert.equal(first.canceled, false)
+
+  openMenu()
+  assert.equal(first.canceled, true, 'reopening the menu cancels the previous expiry')
+  page.click(page.byText('删除', page.byClass('pj-menu')[0])[0])
+  assert.equal(timers.size, 2)
+  const second = [...timers.values()][1]
+  assert.equal(confirmation(), 1)
+
+  // Deliver any uncancelled older timers. With the leak they would disarm the
+  // fresh confirmation for the same task id.
+  for (const timer of timers.values()) {
+    if (timer !== second && !timer.canceled) timer.fn(...timer.args)
+  }
+  assert.equal(confirmation(), 1, 'the new confirmation survives an older timer firing')
+
+  second.fn(...second.args)
+  assert.equal(confirmation(), 0, 'the current timer disarms its own confirmation')
+  assert.equal(page.byText('删除', page.byClass('pj-menu')[0]).length, 1)
+})
+
+test('unmounting the page cancels a pending delete-confirmation timer', async (t) => {
+  const project = {
+    ...SAMPLE_PROJECT,
+    tasks: [{ id: 't1', title: '写测试', brief: '', output: '', status: 'review' }],
+  }
+  const page = await mountPage({
+    projects: [project],
+    detail: { project, memory: SAMPLE_MEMORY },
+  })
+  t.after(() => page.unmount())
+  const realSetTimeout = globalThis.setTimeout
+  const realClearTimeout = globalThis.clearTimeout
+  const timers = new Map()
+  let nextTimer = 1
+  globalThis.setTimeout = (fn, delay, ...args) => {
+    const id = nextTimer++
+    timers.set(id, { fn, delay, args, canceled: false })
+    return id
+  }
+  globalThis.clearTimeout = (id) => {
+    const timer = timers.get(id)
+    if (!timer) return realClearTimeout(id)
+    timer.canceled = true
+  }
+  t.after(() => {
+    globalThis.setTimeout = realSetTimeout
+    globalThis.clearTimeout = realClearTimeout
+  })
+
+  page.byClass('pj-task-row')[0].props.onContextMenu({ preventDefault() {}, stopPropagation() {}, clientX: 8, clientY: 8 })
+  page.click(page.byText('删除', page.byClass('pj-menu')[0])[0])
+  const timer = [...timers.values()][0]
+  assert.ok(timer)
+  assert.equal(timer.canceled, false)
+
+  page.unmount()
+  assert.equal(timer.canceled, true, 'no expiry callback survives the page that armed it')
+})
+
+test('a hidden tab does not poll until it becomes visible', async (t) => {
+  const previousDocument = globalThis.document
+  const listeners = new Map()
+  globalThis.document = {
+    visibilityState: 'hidden',
+    addEventListener(type, listener) {
+      listeners.set(type, listener)
+    },
+    removeEventListener(type, listener) {
+      if (listeners.get(type) === listener) listeners.delete(type)
+    },
+  }
+  t.after(() => {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  })
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: SAMPLE_PROJECT, memory: SAMPLE_MEMORY },
+  })
+  t.after(() => page.unmount())
+  const projectPolls = () => page.requests.filter((entry) => entry.method === 'GET' && entry.path === '/projects').length
+  assert.equal(projectPolls(), 0, 'opening a hidden tab schedules no project poll')
+  assert.equal(listeners.has('visibilitychange'), true)
+
+  globalThis.document.visibilityState = 'visible'
+  listeners.get('visibilitychange')()
+  await page.settle()
+  assert.equal(projectPolls(), 1, 'becoming visible starts the board load')
+  assert.equal(page.textOf(page.byClass('pj-title')[0]), SAMPLE_PROJECT.name)
+})
+
+test('a failed coordinator bind releases the new Session and archives it after restoring the old binding', async (t) => {
+  const sessions = createSessions()
+  const uiWorkspace = createUiWorkspaceArchive()
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: { ...SAMPLE_PROJECT }, memory: SAMPLE_MEMORY },
+    services: { sessions, uiWorkspace },
+  })
+  t.after(() => page.unmount())
+  const baseFetch = globalThis.fetch
+  const patchBodies = []
+  let seenBeforeArchive = null
+  uiWorkspace.beforeArchive = () => {
+    seenBeforeArchive = {
+      releases: sessions.calls.filter((call) => call.kind === 'release').map((call) => call.sessionId),
+      patches: patchBodies.slice(),
+    }
+  }
+  globalThis.fetch = async (url, init) => {
+    const path = String(url).replace('/projects-api', '')
+    const method = (init && init.method) || 'GET'
+    if (path === '/projects/p1' && method === 'PATCH') {
+      const body = JSON.parse(init.body)
+      patchBodies.push(body)
+      if (patchBodies.length === 1) {
+        return { ok: false, status: 503, json: async () => ({ error: 'write_failed' }) }
+      }
+    }
+    return baseFetch(url, init)
+  }
+
+  page.click(page.byText('启动协调者')[0])
+  await page.settle()
+
+  assert.equal(sessions.calls.filter((call) => call.kind === 'create').length, 1)
+  assert.deepEqual(
+    sessions.calls.filter((call) => call.kind === 'release').map((call) => call.sessionId),
+    ['sess-new'],
+    'the retained Session is released when the bind fails',
+  )
+  assert.equal(sessions.calls.filter((call) => call.kind === 'prompt').length, 0)
+  assert.deepEqual(patchBodies, [
+    { coordinatorSessionId: 'sess-new' },
+    { coordinatorSessionId: '' },
+  ], 'the failed bind is followed by a best-effort rollback to the previous value')
+  assert.deepEqual(uiWorkspace.calls, [
+    { sessionId: 'sess-new', options: { stopActivity: true } },
+  ])
+  assert.deepEqual(seenBeforeArchive, {
+    releases: ['sess-new'],
+    patches: [{ coordinatorSessionId: 'sess-new' }, { coordinatorSessionId: '' }],
+  }, 'cleanup releases and rolls back before archiving the orphan')
+  assert.equal(page.textOf(page.byClass('pj-error')[0]), '出错了: write_failed')
+  assert.equal(page.byText('启动协调者').length, 1)
+})
+
+test('a failed bind rollback never archives a Session the project may still reference', async (t) => {
+  const sessions = createSessions()
+  const uiWorkspace = createUiWorkspaceArchive()
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: { ...SAMPLE_PROJECT }, memory: SAMPLE_MEMORY },
+    services: { sessions, uiWorkspace },
+  })
+  t.after(() => page.unmount())
+  const baseFetch = globalThis.fetch
+  const patchBodies = []
+  globalThis.fetch = async (url, init) => {
+    const path = String(url).replace('/projects-api', '')
+    const method = (init && init.method) || 'GET'
+    if (path === '/projects/p1' && method === 'PATCH') {
+      patchBodies.push(JSON.parse(init.body))
+      const error = patchBodies.length === 1 ? 'write_failed' : 'rollback_failed'
+      return { ok: false, status: 503, json: async () => ({ error }) }
+    }
+    return baseFetch(url, init)
+  }
+
+  page.click(page.byText('启动协调者')[0])
+  await page.settle()
+
+  assert.equal(sessions.calls.filter((call) => call.kind === 'create').length, 1)
+  assert.deepEqual(
+    sessions.calls.filter((call) => call.kind === 'release').map((call) => call.sessionId),
+    ['sess-new'],
+  )
+  assert.equal(sessions.calls.filter((call) => call.kind === 'prompt').length, 0)
+  assert.deepEqual(patchBodies, [
+    { coordinatorSessionId: 'sess-new' },
+    { coordinatorSessionId: '' },
+  ])
+  assert.deepEqual(uiWorkspace.calls, [], 'the new Session may remain bound when rollback fails, so it is not archived')
+  assert.equal(page.textOf(page.byClass('pj-error')[0]), '出错了: write_failed', 'the bind failure is reported, not the rollback failure')
+  assert.equal(page.byText('启动协调者').length, 1)
+})
+
+test('a late memory editor response cannot overwrite the same file reopened later', async (t) => {
+  const { registrations } = applyWithFakes()
+  const main = registrations.find((entry) => entry.options.name === 'main')
+  const page = createPageHarness({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: SAMPLE_PROJECT, memory: SAMPLE_MEMORY },
+  })
+  const baseFetch = globalThis.fetch
+  const payload = (text) => ({
+    name: 'known-pitfalls',
+    description: '不要碰 host/index.js',
+    type: 'reference',
+    modified: '2026-11-16T10:00:00.000Z',
+    size: text.length,
+    text,
+    archived: false,
+    stale: false,
+  })
+  let releaseFirstEditor
+  let hits = 0
+  const firstEditorGate = new Promise((resolve) => {
+    releaseFirstEditor = resolve
+  })
+  globalThis.fetch = async (url, init) => {
+    const path = String(url).replace('/projects-api', '')
+    const method = (init && init.method) || 'GET'
+    if (path === '/projects/p1/memory/known-pitfalls' && method === 'GET') {
+      hits += 1
+      if (hits === 1) return { ok: true, status: 200, json: async () => payload('FIRST preview body') }
+      if (hits === 2) {
+        await firstEditorGate
+        return { ok: true, status: 200, json: async () => payload('FIRST stale editor body') }
+      }
+      if (hits === 3) return { ok: true, status: 200, json: async () => payload('SECOND preview body') }
+      return { ok: true, status: 200, json: async () => payload('SECOND fresh editor body') }
+    }
+    return baseFetch(url, init)
+  }
+  t.after(() => page.unmount())
+  page.mount(main.component({}))
+  await page.settle()
+
+  page.click(page.byLabel('设置')[0])
+  page.click(page.byClass('pj-settings-nav-cell')[1])
+  const rows = () => page.byClass('pj-memory-row', page.byClass('pj-settings-options')[0])
+  page.click(page.byClass('pj-memory-open', rows()[2])[0])
+  await page.settle()
+  assert.equal(hits, 1)
+  page.click(page.byLabel('编辑文件 known-pitfalls', page.byClass('pj-modal-dialog')[1])[0])
+  await page.settle()
+  assert.equal(hits, 2, 'the first editor request is still loading')
+  page.click(page.byClass('pj-modal-close', page.byClass('pj-modal-dialog')[1])[0])
+  assert.equal(page.byClass('pj-modal-dialog').length, 1, 'closing the loading editor drops it')
+
+  page.click(page.byClass('pj-memory-open', rows()[2])[0])
+  await page.settle()
+  assert.equal(hits, 3)
+  page.click(page.byLabel('编辑文件 known-pitfalls', page.byClass('pj-modal-dialog')[1])[0])
+  await page.settle()
+  assert.equal(hits, 4)
+  const editor = () => page.byClass('pj-modal-dialog')[1]
+  assert.equal(page.byTag('textarea', editor())[0].props.value, 'SECOND fresh editor body')
+
+  releaseFirstEditor()
+  await page.settle()
+  assert.equal(page.byTag('textarea', editor())[0].props.value, 'SECOND fresh editor body', 'the late first editor response is ignored')
+  assert.equal(page.byClass('pj-memory-error').length, 0)
+})
+test('permanent deletion requires typing the project name and removes the selected project', async (t) => {
+  const first = { ...SAMPLE_PROJECT }
+  const second = { ...SAMPLE_PROJECT, id: 'p2', name: '第二个项目', goal: '留在这里' }
+  const page = await mountPage({
+    projects: [first, second],
+    detail: { project: first, memory: SAMPLE_MEMORY },
+    extraDetails: { p2: { project: second, memory: SAMPLE_MEMORY } },
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byLabel('设置')[0])
+  await page.settle()
+  const options = () => page.byClass('pj-settings-options')[0]
+  const sections = page.byClass('pj-section', options())
+  const deletion = sections[sections.length - 1]
+  assert.equal(page.textOf(page.byClass('pj-section-title', deletion)[0]), '删除项目')
+  const trigger = page.byText('永久删除项目…', deletion)[0]
+  assert.ok(trigger, 'the general group ends with the permanent-delete trigger')
+  assert.equal(trigger.props.disabled, false)
+  page.click(trigger)
+  await page.settle()
+  const dialog = () =>
+    page
+      .byClass('pj-modal-dialog')
+      .find((node) => node.props['aria-labelledby'] === 'pj-delete-project-title')
+  assert.ok(dialog(), 'the typed-name confirmation dialog opened over settings')
+  assert.equal(page.byClass('pj-modal-dialog').length, 2)
+  assert.equal(page.byText('永久删除', dialog())[0].props.disabled, true, 'a blank name cannot confirm')
+  const input = () => page.byLabel('项目名称', dialog())[0]
+  assert.ok(input(), 'the confirmation asks for the project name')
+  assert.equal(input().props.value, '')
+  input().props.onChange({ target: { value: '示例' } })
+  assert.equal(page.byText('永久删除', dialog())[0].props.disabled, true, 'a partial name cannot confirm')
+  input().props.onChange({ target: { value: '示例项目' } })
+  assert.equal(page.byText('永久删除', dialog())[0].props.disabled, false, 'the exact name unlocks confirmation')
+  // Cancelling keeps the project and clears what was typed for the next visit.
+  page.click(page.byText('取消', dialog())[0])
+  assert.equal(dialog(), undefined, 'cancel closes only the confirmation dialog')
+  assert.ok(page.byClass('pj-settings-options')[0], 'settings remains open after cancelling')
+  page.click(page.byText('永久删除项目…', options())[0])
+  await page.settle()
+  assert.equal(input().props.value, '', 'reopening starts from a blank confirmation')
+  assert.equal(page.requests.filter((entry) => entry.method === 'DELETE').length, 0)
+
+  input().props.onChange({ target: { value: '示例项目' } })
+  page.click(page.byText('永久删除', dialog())[0])
+  await page.settle()
+  const deletes = page.requests.filter((entry) => entry.method === 'DELETE')
+  assert.equal(deletes.length, 1)
+  assert.equal(deletes[0].path, '/projects/p1')
+  assert.deepEqual(deletes[0].body, { confirmName: '示例项目' })
+  assert.equal(dialog(), undefined, 'the confirmation closes after a successful delete')
+  assert.equal(page.byClass('pj-modal-dialog').length, 0, 'settings closes with the deleted project')
+  assert.deepEqual(page.byClass('pj-list-name').map((node) => page.textOf(node)), ['第二个项目'])
+  assert.equal(page.textOf(page.byClass('pj-title')[0]), '第二个项目', 'the next project becomes the selected board')
+  assert.equal(page.byClass('pj-list-item')[0].props.className.includes('pj-active'), true)
+  assert.ok(
+    page.byClass('pj-notice').some((node) => page.textOf(node) === '项目已删除。'),
+    'the page reports the deletion',
+  )
+  assert.ok(
+    page.requests.some((entry) => entry.method === 'GET' && entry.path === '/projects/p2'),
+    'the board refreshes the next project after the delete',
+  )
+})
+
+test('a refused deletion keeps the confirmation open with the diagnostic and can be retried', async (t) => {
+  const refusal = { status: 409, error: 'project_has_active_workers: worker t-1 is still active' }
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: SAMPLE_PROJECT, memory: SAMPLE_MEMORY },
+    deleteFailure: refusal,
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byLabel('设置')[0])
+  await page.settle()
+  page.click(page.byText('永久删除项目…')[0])
+  await page.settle()
+  const dialog = () =>
+    page
+      .byClass('pj-modal-dialog')
+      .find((node) => node.props['aria-labelledby'] === 'pj-delete-project-title')
+  const input = () => page.byLabel('项目名称', dialog())[0]
+  input().props.onChange({ target: { value: SAMPLE_PROJECT.name } })
+  page.click(page.byText('永久删除', dialog())[0])
+  await page.settle()
+
+  assert.equal(page.requests.filter((entry) => entry.method === 'DELETE').length, 1)
+  assert.ok(dialog(), 'a refused delete leaves the confirmation open')
+  assert.equal(page.byClass('pj-modal-dialog').length, 2, 'settings stays underneath the confirmation')
+  assert.equal(page.textOf(page.byClass('pj-error', dialog())[0]), refusal.error, 'the Host diagnostic is shown verbatim')
+  assert.equal(input().props.value, SAMPLE_PROJECT.name, 'the typed name is kept for the retry')
+  assert.equal(page.byText('永久删除', dialog())[0].props.disabled, false, 'the retry is available once the request settles')
+  assert.deepEqual(page.byClass('pj-list-name').map((node) => page.textOf(node)), [SAMPLE_PROJECT.name], 'the failed delete keeps the project')
+
+  // Once the blocking condition is gone the same dialog retries and succeeds.
+  refusal.error = null
+  page.click(page.byText('永久删除', dialog())[0])
+  await page.settle()
+  assert.equal(page.requests.filter((entry) => entry.method === 'DELETE').length, 2)
+  assert.equal(dialog(), undefined)
+  assert.equal(page.byClass('pj-modal-dialog').length, 0)
+  assert.deepEqual(page.byClass('pj-list-name').map((node) => page.textOf(node)), [])
+  assert.equal(page.textOf(page.byClass('pj-title')[0]), '项目', 'the empty board returns to the default heading')
+  assert.ok(page.byClass('pj-notice').some((node) => page.textOf(node) === '项目已删除。'))
+})
+
+test('a deletion with leftover files shows the Host cleanup warning instead of a clean success', async (t) => {
+  const warning = 'Project p1 was removed from the board, but some of its leftover files could not be erased (simulated EACCES).'
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: SAMPLE_PROJECT, memory: SAMPLE_MEMORY },
+    deleteCleanupWarning: warning,
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byLabel('设置')[0])
+  await page.settle()
+  page.click(page.byText('永久删除项目…')[0])
+  await page.settle()
+  const dialog = () =>
+    page
+      .byClass('pj-modal-dialog')
+      .find((node) => node.props['aria-labelledby'] === 'pj-delete-project-title')
+  page.byLabel('项目名称', dialog())[0].props.onChange({ target: { value: SAMPLE_PROJECT.name } })
+  page.click(page.byText('永久删除', dialog())[0])
+  await page.settle()
+
+  assert.equal(page.requests.filter((entry) => entry.method === 'DELETE').length, 1)
+  assert.equal(dialog(), undefined)
+  assert.deepEqual(page.byClass('pj-list-name').map((node) => page.textOf(node)), [], 'the board row is gone')
+  const notices = page.byClass('pj-notice').map((node) => page.textOf(node))
+  assert.ok(
+    notices.some((text) => text.includes('项目已删除。') && text.includes('清理警告：') && text.includes(warning)),
+    'the page reports both the deletion and the leftover-file warning verbatim',
+  )
+  assert.equal(
+    notices.some((text) => text === '项目已删除。'),
+    false,
+    'leftover files never produce a clean success message',
+  )
 })

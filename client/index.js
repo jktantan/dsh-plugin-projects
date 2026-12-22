@@ -20,7 +20,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: '@fatwang2/dsh-projects',
+  id: '@jktantan/dsh-plugin-projects',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -108,15 +108,31 @@ window.__ModuleLoader__.load({
       archiveRunning: 'The executor is still running. Wait for it to finish first.',
       archiveParamRejected: 'The archive request was rejected, so the task was not deleted:',
       switchDiscard: 'Discard unsaved changes and switch projects?',
-      archivedHint: 'This project is archived. Unarchive it to dispatch tasks.',
+      discardUnsaved: 'Discard unsaved changes and close?',
+      archivedHint: 'This project is archived. Its data is kept and it still appears in the list with an Archived badge. Unarchive it to dispatch tasks.',
       worker: 'worker',
       archive: 'Archive',
       unarchive: 'Unarchive',
       archivedBadge: 'Archived',
       archiveSection: 'Archive project',
       archiveWarning:
-        'Archiving hides this project from the list. Its tasks, shared memory and sessions are kept, and you can unarchive it here at any time. Worktrees created for its tasks are removed.',
+        'Archiving only sets a flag: the project stays in the list with an Archived badge, and its tasks, shared memory and sessions are kept. Worktrees created for its tasks are removed on a best-effort basis. You can unarchive it here at any time.',
       archiveConfirm: 'Confirm archive',
+      deleteProjectSection: 'Delete project',
+      deleteProjectOpen: 'Delete project permanently…',
+      deleteProjectHint:
+        'Permanently erases the project record, its tasks and its shared memory, and removes the worktrees and branches created for its tasks. This cannot be undone.',
+      deleteProjectSessionHint:
+        'Worker sessions are archived on a best-effort basis only. Session logs are never deleted. The coordinator, the current session and sessions owned by other projects are left untouched.',
+      deleteProjectTarget: 'Project to delete',
+      deleteProjectConfirmHint:
+        'Type the project name exactly to confirm. Active workers or incomplete cleanup stop deletion so you can retry.',
+      deleteProjectNameLabel: 'Project name',
+      deleteProjectConfirm: 'Delete permanently',
+      deleteProjectNameRequired: 'Type the project name to confirm deletion.',
+      deleteProjectNameMismatch: 'The name does not match this project.',
+      projectDeleted: 'Project deleted.',
+      projectDeletedCleanupWarning: 'Cleanup warning:',
       queued: 'Queued',
       running: 'Running',
       review: 'Ready for review',
@@ -130,6 +146,7 @@ window.__ModuleLoader__.load({
       coordinatorCreated: 'Coordinator session started.',
       coordinatorResumed: 'Coordinator session opened.',
       coordinatorChatFailed: 'The embedded conversation could not start. Open it in the workspace instead.',
+      conversationUnavailable: 'The conversation surface is unavailable.',
       coordinatorArchived: 'This conversation is archived, so new messages do not run. Restore it to continue.',
       restore: 'Restore',
       coordinatorRestored: 'Conversation restored.',
@@ -263,15 +280,31 @@ window.__ModuleLoader__.load({
       archiveRunning: '执行者仍在运行，请先等它结束。',
       archiveParamRejected: '归档参数被拒绝，任务未删除：',
       switchDiscard: '放弃未保存的修改并切换项目？',
-      archivedHint: '项目已归档，取消归档后才能派发任务。',
+      discardUnsaved: '放弃未保存的修改并关闭？',
+      archivedHint: '项目已归档，数据仍保留，并会继续显示在列表中（已归档）。取消归档后才能派发任务。',
       worker: '执行者',
       archive: '归档',
       unarchive: '取消归档',
       archivedBadge: '已归档',
       archiveSection: '归档项目',
       archiveWarning:
-        '归档后项目会从列表中隐藏。任务、共享记忆与会话都会保留，随时可以在这里取消归档；为任务创建的 worktree 会被删除。',
+        '归档只会设置标志：项目仍留在列表中并显示「已归档」标记，任务、共享记忆与会话都会保留；为任务创建的 worktree 会尽力移除。随时可以在这里取消归档。',
       archiveConfirm: '确认归档',
+      deleteProjectSection: '删除项目',
+      deleteProjectOpen: '永久删除项目…',
+      deleteProjectHint:
+        '永久删除项目记录、任务与共享记忆，并移除为其任务创建的 worktree 和分支。此操作无法撤销。',
+      deleteProjectSessionHint:
+        '执行者会话只会尽力归档，绝不会删除会话日志；协调者、当前会话以及属于其它项目的会话不会被触碰。',
+      deleteProjectTarget: '将要删除的项目',
+      deleteProjectConfirmHint:
+        '请输入完全一致的项目名称以确认。仍有执行中的 worker 或清理未完成时会拒绝删除，可以稍后重试。',
+      deleteProjectNameLabel: '项目名称',
+      deleteProjectConfirm: '永久删除',
+      deleteProjectNameRequired: '请输入项目名称以确认删除。',
+      deleteProjectNameMismatch: '名称与该项目的名称不一致。',
+      projectDeleted: '项目已删除。',
+      projectDeletedCleanupWarning: '清理警告：',
       queued: '排队中',
       running: '执行中',
       review: '待验收',
@@ -285,6 +318,7 @@ window.__ModuleLoader__.load({
       coordinatorCreated: '协调者会话已启动。',
       coordinatorResumed: '已打开协调者会话。',
       coordinatorChatFailed: '内嵌对话启动失败，请在会话中打开。',
+      conversationUnavailable: '对话界面暂时不可用。',
       coordinatorArchived: '这个会话已归档，新消息不会运行。恢复后才能继续。',
       restore: '恢复',
       coordinatorRestored: '会话已恢复。',
@@ -553,6 +587,8 @@ window.__ModuleLoader__.load({
 .pj-section-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px}
 .pj-section-title{font-size:14px;font-weight:600;margin:0}
 .pj-hint{margin:0;font-size:12px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
+.pj-delete-warning{font-size:13px;line-height:1.6;color:var(--dsw-alias-label-primary)}
+.pj-delete-name{padding:8px 12px;border-radius:var(--dsw-radius-md);background:var(--dsw-alias-bg-layer-3);font-size:13px;font-weight:500;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}
 .pj-section > .pj-hint{margin-bottom:8px}
 /* The danger rule closes the general group: a danger-tinted rule above it and
    the error ink on its title, so the one irreversible action never reads as
@@ -2153,6 +2189,14 @@ ${SHARED_CSS}${DISPATCH_RULES}
         console.error('projects: embedded conversation failed', error)
       }
 
+      componentDidUpdate(previousProps) {
+        // A different Session is a fresh attempt: the old slot dependencies
+        // may already be mounted, so clear a failure owned by the previous id.
+        if (this.state.failed && previousProps.sessionId !== this.props.sessionId) {
+          this.setState({ failed: false })
+        }
+      }
+
       render() {
         return this.state.failed ? this.props.fallback : this.props.children
       }
@@ -2167,7 +2211,7 @@ ${SHARED_CSS}${DISPATCH_RULES}
 
     /** Render the shared Conversation content for one bound Session. */
     function ConversationContentHost(props) {
-      const { sessionId, useSession, useConversation, useSessions, renderFactorySlot } = props
+      const { sessionId, useSession, useConversation, useSessions, renderFactorySlot, onWorkspaceSelected } = props
       const session = useSession((value) => value)
       const conversation = typeof useConversation === 'function' ? useConversation((value) => value) : undefined
       const active = (conversation && conversation.activeTargets && conversation.activeTargets.size > 0)
@@ -2180,15 +2224,17 @@ ${SHARED_CSS}${DISPATCH_RULES}
       const resolved = settling ? 'settling' : hero ? 'hero' : 'active'
       return renderFactorySlot(
         'conversation.content',
-        { variant: 'embedded', phase: resolved, hero },
+        { variant: 'embedded', phase: resolved, hero, onWorkspaceSelected },
         { slots: { views: FixedChatView } },
       )
     }
 
     /** The `projects.conversation` occupant: one Conversation occurrence. */
     function EmbeddedConversation(props) {
+      const translate =
+        typeof props.translate === 'function' ? props.translate : (key) => EN[key] || key
       if (typeof props.useSession !== 'function' || typeof props.renderFactorySlot !== 'function') {
-        return h('div', { className: 'pj-empty' }, 'The conversation surface is unavailable.')
+        return h('div', { className: 'pj-empty' }, translate('conversationUnavailable'))
       }
       return h(ConversationContentHost, props)
     }
@@ -2231,10 +2277,17 @@ ${SHARED_CSS}${DISPATCH_RULES}
       // Archiving is destructive, so the settings dialog arms it on the first
       // press and only the second one archives.
       const [archiveArmed, setArchiveArmed] = useState(false)
+      // Deleting a project is permanent and asks for its exact name, so it has
+      // its own dialog and its own error slot on top of the settings panel.
+      const [deleteProjectOpen, setDeleteProjectOpen] = useState(false)
+      const [deleteProjectName, setDeleteProjectName] = useState('')
+      const [deleteProjectError, setDeleteProjectError] = useState('')
+      const deleteProjectTrigger = useRef(null)
       const newProjectTrigger = useRef(null)
       const settingsTrigger = useRef(null)
       const [confirmDeleteId, setConfirmDeleteId] = useState(null)
       const confirmDeleteAt = useRef(0)
+      const confirmDeleteTimer = useRef(null)
       const [thread, setThread] = useState(null)
       const [execTarget, setExecTarget] = useState(null)
       // The worker model catalog from `GET /projects-api/models`. The Host
@@ -2347,6 +2400,28 @@ ${SHARED_CSS}${DISPATCH_RULES}
       const selectedRef = useRef(null)
       const goalDirtyRef = useRef(false)
       const memoryDirtyRef = useRef(false)
+      const listRequestRef = useRef(0)
+      const detailRequestRef = useRef(0)
+      const memoryPreviewRequest = useRef(0)
+      const memoryEditorRequest = useRef(0)
+
+      const clearConfirmDeleteTimer = useCallback(() => {
+        if (confirmDeleteTimer.current !== null) {
+          clearTimeout(confirmDeleteTimer.current)
+          confirmDeleteTimer.current = null
+        }
+      }, [])
+
+      // Closing the menu also drops an armed delete: its timeout must never
+      // outlive the menu it belongs to and hide a later confirmation.
+      const closeTaskMenu = useCallback(() => {
+        clearConfirmDeleteTimer()
+        confirmDeleteAt.current = 0
+        setConfirmDeleteId(null)
+        setMenu(null)
+      }, [clearConfirmDeleteTimer])
+
+      useEffect(() => () => clearConfirmDeleteTimer(), [clearConfirmDeleteTimer])
 
       useEffect(() => {
         selectedRef.current = selectedId
@@ -2450,12 +2525,12 @@ ${SHARED_CSS}${DISPATCH_RULES}
         const onPointerDown = (event) => {
           const node = menuRef.current
           if (node && typeof node.contains === 'function' && node.contains(event.target)) return
-          setMenu(null)
+          closeTaskMenu()
         }
         const onKeyDown = (event) => {
-          if (event.key === 'Escape') setMenu(null)
+          if (event.key === 'Escape') closeTaskMenu()
         }
-        const onScroll = () => setMenu(null)
+        const onScroll = () => closeTaskMenu()
         window.addEventListener('pointerdown', onPointerDown, true)
         window.addEventListener('keydown', onKeyDown, true)
         window.addEventListener('scroll', onScroll, true)
@@ -2466,7 +2541,7 @@ ${SHARED_CSS}${DISPATCH_RULES}
           window.removeEventListener('scroll', onScroll, true)
           window.removeEventListener('resize', onScroll)
         }
-      }, [menu])
+      }, [menu, closeTaskMenu])
 
       // Measure the painted menu once and pull it back inside the viewport, so a
       // right-click near an edge still shows the whole menu.
@@ -2494,14 +2569,19 @@ ${SHARED_CSS}${DISPATCH_RULES}
       }, [menu, menuIndex])
 
       const loadProjects = useCallback(async () => {
+        const request = ++listRequestRef.current
         const data = await api('/projects')
-        setProjects(Array.isArray(data.projects) ? data.projects : [])
+        const list = Array.isArray(data.projects) ? data.projects : []
+        if (request === listRequestRef.current) setProjects(list)
         return data.projects || []
       }, [])
 
       const loadDetail = useCallback(async (id) => {
+        const request = ++detailRequestRef.current
         const data = await api(`/projects/${id}`)
-        setDetail(data)
+        // A slower answer for a project the user already left must not
+        // replace the board they are looking at now.
+        if (request === detailRequestRef.current && selectedRef.current === id) setDetail(data)
         return data
       }, [])
 
@@ -2514,16 +2594,33 @@ ${SHARED_CSS}${DISPATCH_RULES}
             setSelectedId(target)
             await loadDetail(target)
           } else {
+            selectedRef.current = null
+            setSelectedId(null)
+            detailRequestRef.current += 1
             setDetail(null)
           }
         },
         [loadDetail, loadProjects],
       )
 
-      // One poll loop keeps the board current while the page is open.
+      // One poll loop keeps the board current while the page is open. The next
+      // tick is scheduled only after this one finishes, so a slow request never
+      // stacks overlapping polls, and a hidden tab does not poll at all.
       useEffect(() => {
         let stopped = false
+        let running = false
+        let timer = null
+        const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden'
+        const schedule = () => {
+          if (stopped || hidden()) return
+          timer = setTimeout(() => {
+            timer = null
+            void tick()
+          }, 4000)
+        }
         const tick = async () => {
+          if (stopped || running) return
+          running = true
           try {
             const list = await loadProjects()
             if (stopped) return
@@ -2533,21 +2630,34 @@ ${SHARED_CSS}${DISPATCH_RULES}
                 selectedRef.current = target
                 setSelectedId(target)
               }
-              const data = await loadDetail(target)
-              if (stopped) return
-              setDetail(data)
+              await loadDetail(target)
             }
           } catch (failure) {
             if (!stopped) setError(messageOf(failure))
+          } finally {
+            running = false
+            schedule()
           }
         }
-        void tick()
-        const timer = setInterval(() => {
-          void tick()
-        }, 4000)
+        const onVisibility = () => {
+          if (hidden()) {
+            if (timer !== null) {
+              clearTimeout(timer)
+              timer = null
+            }
+            return
+          }
+          if (!running && timer === null) void tick()
+        }
+        if (!hidden()) void tick()
+        if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
         return () => {
           stopped = true
-          clearInterval(timer)
+          if (timer !== null) {
+            clearTimeout(timer)
+            timer = null
+          }
+          if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
         }
       }, [loadDetail, loadProjects])
 
@@ -2640,13 +2750,18 @@ ${SHARED_CSS}${DISPATCH_RULES}
         setArchiveArmed(false)
         setFilterOpen(false)
         setHiddenGroups({})
+        memoryPreviewRequest.current += 1
+        memoryEditorRequest.current += 1
         setMemoryPreview(null)
         setMemoryEditor(null)
         setMemoryDeleteArmed('')
         setSettingsGroup('general')
         setExecTarget((current) => (current ? null : current))
-        setMenu(null)
-      }, [detail?.project?.id])
+        closeTaskMenu()
+        setDeleteProjectOpen(false)
+        setDeleteProjectName('')
+        setDeleteProjectError('')
+      }, [detail?.project?.id, closeTaskMenu])
 
       useEffect(() => {
         if (!detail) return
@@ -2672,6 +2787,11 @@ ${SHARED_CSS}${DISPATCH_RULES}
         } finally {
           setBusy(false)
         }
+      }
+
+      const confirmDiscard = (key) => {
+        if (typeof window === 'undefined' || typeof window.confirm !== 'function') return true
+        return window.confirm(t(key))
       }
 
       const project = detail?.project || null
@@ -2749,12 +2869,22 @@ ${SHARED_CSS}${DISPATCH_RULES}
         setNewProject(BLANK_PROJECT)
       }
 
-      // Closing the editor drops the buffer and its dirty flag together: the
-      // switch-project guard must not keep asking about a dialog that is gone.
-      const closeMemoryEditor = () => {
+      // Dropping the editor buffer also invalidates its in-flight read, so a
+      // late response cannot recreate the dialog that was just closed.
+      const discardMemoryEditor = () => {
+        memoryEditorRequest.current += 1
         memoryDirtyRef.current = false
         setMemoryDirty(false)
         setMemoryEditor(null)
+      }
+
+      const closeMemoryEditor = (force = false) => {
+        if (force !== true) {
+          if (busy) return false
+          if ((memoryDirtyRef.current || memoryDirty) && !confirmDiscard('discardUnsaved')) return false
+        }
+        discardMemoryEditor()
+        return true
       }
 
       const openSettings = () => {
@@ -2762,32 +2892,54 @@ ${SHARED_CSS}${DISPATCH_RULES}
         // The panel always opens on the first group, never on whatever group
         // the last visit ended on.
         setSettingsGroup('general')
+        memoryPreviewRequest.current += 1
         setMemoryPreview(null)
-        closeMemoryEditor()
+        discardMemoryEditor()
         setMemoryDeleteArmed('')
         setShowSettings(true)
       }
 
       // Closing the settings dialog closes whatever it opened on top: a memory
-      // preview or the editor must not outlive the surface it belongs to.
-      const closeSettings = () => {
+      // preview or the editor must not outlive the surface it belongs to. The
+      // same guard protects an unsaved goal or memory body; `force === true` is
+      // reserved for the explicit discard path, never for a DOM event argument.
+      const closeSettings = (force = false) => {
+        if (force !== true) {
+          if (busy) return false
+          if (
+            (goalDirtyRef.current || goalDirty || memoryDirtyRef.current || memoryDirty) &&
+            !confirmDiscard('discardUnsaved')
+          ) {
+            return false
+          }
+        }
         setArchiveArmed(false)
+        memoryPreviewRequest.current += 1
         setMemoryPreview(null)
-        closeMemoryEditor()
+        discardMemoryEditor()
         setMemoryDeleteArmed('')
+        setDeleteProjectOpen(false)
+        setDeleteProjectName('')
+        setDeleteProjectError('')
         setSettingsGroup('general')
         setShowSettings(false)
+        return true
       }
 
       // Switching groups only swaps the options column. The archive
       // confirmation, the armed memory delete and the two memory dialogs belong
-      // to the group that opens them, so a switch disarms and closes them.
+      // to the group that opens them, so a switch disarms and closes them. The
+      // goal stays in its field, so only a dirty memory body needs confirmation.
       const selectSettingsGroup = (group) => {
+        if (busy) return false
+        if ((memoryDirtyRef.current || memoryDirty) && !confirmDiscard('discardUnsaved')) return false
         setArchiveArmed(false)
+        memoryPreviewRequest.current += 1
         setMemoryPreview(null)
-        closeMemoryEditor()
+        discardMemoryEditor()
         setMemoryDeleteArmed('')
         setSettingsGroup(group)
+        return true
       }
 
       // One POST carries every field the dialog collects. Autonomy is not one of
@@ -2848,27 +3000,34 @@ ${SHARED_CSS}${DISPATCH_RULES}
       // One memory file, fetched by name: the project payload carries metadata
       // only. A stale answer for another file — or for a dialog that has since
       // closed — is dropped instead of overwriting what is on screen.
-      const fetchMemoryFile = async (name) => {
-        if (!projectId || !name) return null
-        return api(`/projects/${projectId}/memory/${encodeURIComponent(name)}`)
+      const fetchMemoryFile = async (name, forProject = projectId) => {
+        if (!forProject || !name) return null
+        return api(`/projects/${forProject}/memory/${encodeURIComponent(name)}`)
       }
 
       // The preview is the file's own dialog: closing it also disarms its delete,
-      // because the confirmation belongs to the dialog that opened it.
+      // because the confirmation belongs to the dialog that opened it. Invalidating
+      // the request here drops a late answer for the dialog that just closed.
       const closeMemoryPreview = () => {
+        memoryPreviewRequest.current += 1
         setMemoryDeleteArmed('')
         setMemoryPreview(null)
       }
 
       const openMemoryPreview = (file) => {
         if (!file || !projectId) return
+        const targetProject = projectId
+        const request = ++memoryPreviewRequest.current
         setMemoryDeleteArmed('')
-        setMemoryPreview({ ...file, text: '', loading: true, error: '' })
-        void fetchMemoryFile(file.name)
+        setMemoryPreview({ ...file, projectId: targetProject, request, text: '', loading: true, error: '' })
+        // Reads are scoped to the project the dialog was opened for, and only
+        // the latest request for that same file may fill it. A repeated name
+        // in another project (or a reopened dialog) is a different answer.
+        void fetchMemoryFile(file.name, targetProject)
           .then((data) => {
             if (!data) return
             setMemoryPreview((current) =>
-              current && current.name === file.name
+              current && current.name === file.name && current.projectId === targetProject && current.request === request
                 ? {
                     ...current,
                     ...data,
@@ -2883,7 +3042,7 @@ ${SHARED_CSS}${DISPATCH_RULES}
           })
           .catch((failure) => {
             setMemoryPreview((current) =>
-              current && current.name === file.name
+              current && current.name === file.name && current.projectId === targetProject && current.request === request
                 ? { ...current, loading: false, error: `${t('memoryLoadFailed')} ${messageOf(failure)}` }
                 : current,
             )
@@ -2892,29 +3051,33 @@ ${SHARED_CSS}${DISPATCH_RULES}
 
       const openMemoryEditor = (file) => {
         if (!file || !projectId) return
+        const targetProject = projectId
+        const request = ++memoryEditorRequest.current
         memoryDirtyRef.current = false
         setMemoryDirty(false)
         setMemoryDeleteArmed('')
         setMemoryEditor({
           ...file,
+          projectId: targetProject,
+          request,
           description: file.description || '',
           type: file.type || '',
           text: '',
           loading: true,
           error: '',
         })
-        void fetchMemoryFile(file.name)
+        void fetchMemoryFile(file.name, targetProject)
           .then((data) => {
             if (!data) return
             setMemoryEditor((current) =>
-              current && current.name === file.name
+              current && current.name === file.name && current.projectId === targetProject && current.request === request
                 ? { ...current, ...data, loading: false, error: '' }
                 : current,
             )
           })
           .catch((failure) => {
             setMemoryEditor((current) =>
-              current && current.name === file.name
+              current && current.name === file.name && current.projectId === targetProject && current.request === request
                 ? { ...current, loading: false, error: `${t('memoryLoadFailed')} ${messageOf(failure)}` }
                 : current,
             )
@@ -2936,7 +3099,9 @@ ${SHARED_CSS}${DISPATCH_RULES}
       const saveMemory = () =>
         run(async () => {
           if (!projectId || !memoryEditor) return ''
-          await api(`/projects/${projectId}/memory`, {
+          const targetProject = memoryEditor.projectId || projectId
+          const request = memoryEditor.request
+          await api(`/projects/${targetProject}/memory`, {
             method: 'POST',
             body: JSON.stringify({
               name: memoryEditor.name,
@@ -2945,8 +3110,10 @@ ${SHARED_CSS}${DISPATCH_RULES}
               text: memoryEditor.text,
             }),
           })
-          closeMemoryEditor()
-          await refresh(projectId)
+          // `busy` is true while this save runs, so the guarded close would
+          // refuse; this explicit discard is for the buffer that was just saved.
+          if (memoryEditorRequest.current === request) discardMemoryEditor()
+          await refresh(targetProject)
           return t('saved')
         })
 
@@ -2962,9 +3129,13 @@ ${SHARED_CSS}${DISPATCH_RULES}
             return ''
           }
           setMemoryDeleteArmed('')
-          await api(`/projects/${projectId}/memory/${encodeURIComponent(file.name)}`, { method: 'DELETE' })
-          setMemoryPreview((current) => (current && current.name === file.name ? null : current))
-          await refresh(projectId)
+          const targetProject = projectId
+          await api(`/projects/${targetProject}/memory/${encodeURIComponent(file.name)}`, { method: 'DELETE' })
+          memoryPreviewRequest.current += 1
+          setMemoryPreview((current) =>
+            current && current.name === file.name && current.projectId === targetProject ? null : current,
+          )
+          await refresh(targetProject)
           return t('memoryDeleted')
         })
 
@@ -3008,6 +3179,79 @@ ${SHARED_CSS}${DISPATCH_RULES}
           await api(`/projects/${projectId}`, { method: 'PATCH', body: JSON.stringify({ archived }) })
           await refresh(projectId)
           return archived ? t('archived') : t('unarchived')
+        })
+
+      // The delete trigger lives at the end of the danger zone. Opening the
+      // dialog clears any prior typing and error; closing it is refused while
+      // a delete request is in flight so the page cannot lose the failure text.
+      const openDeleteProject = () => {
+        if (busy || !project) return
+        setArchiveArmed(false)
+        setDeleteProjectName('')
+        setDeleteProjectError('')
+        setDeleteProjectOpen(true)
+      }
+
+      const closeDeleteProject = () => {
+        if (busy) return
+        setDeleteProjectOpen(false)
+        setDeleteProjectName('')
+        setDeleteProjectError('')
+      }
+
+      // Only the Host can erase the data. The page sends the typed name as the
+      // confirmation, and the confirm button stays disabled until it matches.
+      // On success the list drops the row immediately, the next project (if
+      // any) becomes selected, and the settings panel closes with the project.
+      // A rejected delete keeps the dialog open with the Host's diagnostic so
+      // the user can fix the cause and retry without losing the board.
+      const deleteProject = () =>
+        run(async () => {
+          if (!projectId || !project) return ''
+          const confirmName = deleteProjectName.trim()
+          if (!confirmName) {
+            setDeleteProjectError(t('deleteProjectNameRequired'))
+            return ''
+          }
+          if (confirmName !== project.name) {
+            setDeleteProjectError(t('deleteProjectNameMismatch'))
+            return ''
+          }
+          setDeleteProjectError('')
+          let result
+          try {
+            result = await api(`/projects/${projectId}`, {
+              method: 'DELETE',
+              body: JSON.stringify({ confirmName }),
+            })
+          } catch (failure) {
+            setDeleteProjectError(messageOf(failure))
+            return ''
+          }
+          const remaining = projects.filter((entry) => entry.id !== projectId)
+          const nextId = remaining[0]?.id || null
+          setProjects(remaining)
+          setDeleteProjectOpen(false)
+          setDeleteProjectName('')
+          setDeleteProjectError('')
+          setExecTarget(null)
+          setThread((current) => (current ? null : current))
+          selectedRef.current = nextId
+          setSelectedId(nextId)
+          detailRequestRef.current += 1
+          setDetail(null)
+          closeSettings(true)
+          await refresh(nextId || undefined)
+          // A poll that started before the delete may have surfaced a 404 for
+          // the removed project; the successful refresh supersedes it.
+          setError('')
+          // The board entry is gone, but a tombstone left behind by a failed
+          // rm still needs the user's attention: never report a clean delete.
+          const cleanupWarning =
+            result?.cleanup?.complete === false ? String(result.cleanup.warning || '').trim() : ''
+          return cleanupWarning
+            ? `${t('projectDeleted')} ${t('projectDeletedCleanupWarning')} ${cleanupWarning}`
+            : t('projectDeleted')
         })
 
       const patchTask = (taskId, patch) =>
@@ -3119,16 +3363,15 @@ ${SHARED_CSS}${DISPATCH_RULES}
       }
 
       const selectProject = (entry) => {
-        if (
-          (goalDirtyRef.current || memoryDirtyRef.current) &&
-          typeof window.confirm === 'function' &&
-          !window.confirm(t('switchDiscard'))
-        ) {
-          return
-        }
+        if ((goalDirtyRef.current || memoryDirtyRef.current) && !confirmDiscard('switchDiscard')) return
         selectedRef.current = entry.id
         setSelectedId(entry.id)
-        void loadDetail(entry.id).catch((failure) => setError(messageOf(failure)))
+        // Drop the previous project immediately: until the new detail lands,
+        // showing its tasks under the new selection would offer the wrong actions.
+        setDetail(null)
+        void loadDetail(entry.id).catch((failure) => {
+          if (selectedRef.current === entry.id) setError(messageOf(failure))
+        })
       }
 
       // Native pointer events, no dependency: the drag listens on the window so
@@ -3196,7 +3439,8 @@ ${SHARED_CSS}${DISPATCH_RULES}
       const openTaskMenu = (event, task) => {
         if (event && typeof event.preventDefault === 'function') event.preventDefault()
         if (event && typeof event.stopPropagation === 'function') event.stopPropagation()
-        setConfirmDeleteId(null)
+        // Also drops an armed delete (and its timeout) from the previous menu.
+        closeTaskMenu()
         setMenu({
           taskId: task.id,
           x: Number(event && event.clientX) || 0,
@@ -3424,6 +3668,7 @@ ${SHARED_CSS}${DISPATCH_RULES}
           // The threads' defaults, then the archive action at the very end.
           renderThreadsSection(),
           renderArchiveSection(),
+          renderDeleteProjectSection(),
         )
 
       // The threads section: how many threads this project runs at once, and
@@ -3682,6 +3927,37 @@ ${SHARED_CSS}${DISPATCH_RULES}
         return renderGeneralSettings()
       }
 
+      // Permanent deletion sits below archiving, separated as its own danger
+      // zone. Opening it only shows the confirmation dialog; nothing is sent
+      // until the user types the project name there and presses the red button.
+      const renderDeleteProjectSection = () =>
+        h(
+          'div',
+          { className: 'pj-section pj-danger-zone' },
+          h(
+            'div',
+            { className: 'pj-section-head' },
+            h('h2', { className: 'pj-section-title' }, t('deleteProjectSection')),
+          ),
+          h('div', { className: 'pj-hint' }, t('deleteProjectHint')),
+          h(
+            'div',
+            { className: 'pj-danger-actions' },
+            h(
+              'button',
+              {
+                className: 'pj-btn pj-btn-danger',
+                type: 'button',
+                ref: deleteProjectTrigger,
+                disabled: busy,
+                onClick: openDeleteProject,
+              },
+              h(TrashIcon, { size: 14 }),
+              t('deleteProjectOpen'),
+            ),
+          ),
+        )
+
       // One browse-only row: the file's name, description, size and modified
       // date. It opens the file's preview, and nothing else — editing and
       // deleting are the preview's actions, so a hovered row has no buttons.
@@ -3873,12 +4149,19 @@ ${SHARED_CSS}${DISPATCH_RULES}
         // A task that never ran has no executor session, so there is nothing to
         // archive and the second stage offers a single action.
         const canArchive = Boolean(task.childSessionId)
+        // Each menu owns at most one expiry timeout. Re-arming or closing clears
+        // the previous one, so an old timer can never hide a later confirmation.
+        const armExpiry = () => {
+          clearConfirmDeleteTimer()
+          confirmDeleteTimer.current = setTimeout(() => {
+            confirmDeleteTimer.current = null
+            setConfirmDeleteId((current) => (current === task.id ? null : current))
+          }, 3000)
+        }
         const armDelete = () => {
           setConfirmDeleteId(task.id)
           confirmDeleteAt.current = Date.now()
-          setTimeout(() => {
-            setConfirmDeleteId((current) => (current === task.id ? null : current))
-          }, 3000)
+          armExpiry()
         }
         // A double-click cannot confirm itself: the second press only counts
         // once the arm has settled, and a press that arrives too early re-arms.
@@ -3886,19 +4169,19 @@ ${SHARED_CSS}${DISPATCH_RULES}
         const confirmDelete = () => {
           if (!settled()) {
             confirmDeleteAt.current = Date.now()
+            armExpiry()
             return
           }
-          setConfirmDeleteId(null)
-          setMenu(null)
+          closeTaskMenu()
           void deleteTask(task.id)
         }
         const confirmArchive = () => {
           if (!settled()) {
             confirmDeleteAt.current = Date.now()
+            armExpiry()
             return
           }
-          setConfirmDeleteId(null)
-          setMenu(null)
+          closeTaskMenu()
           void deleteTask(task.id, { archive: true })
         }
         // `resolved` is a status value now, so the row's label and its filled
@@ -3910,7 +4193,7 @@ ${SHARED_CSS}${DISPATCH_RULES}
             icon: h(ResolveIcon, { done: accepted }),
             label: accepted ? t('unresolve') : t('resolve'),
             onSelect: () => {
-              setMenu(null)
+              closeTaskMenu()
               void toggleResolved(task)
             },
           },
@@ -4179,7 +4462,11 @@ ${SHARED_CSS}${DISPATCH_RULES}
                 { className: 'pj-chat-body' },
                 h(
                   EmbeddedBoundary,
-                  { fallback: h('div', { className: 'pj-empty' }, t('workerChatFailed')) },
+                  {
+                    key: execTarget.sessionId,
+                    sessionId: execTarget.sessionId,
+                    fallback: h('div', { className: 'pj-empty' }, t('workerChatFailed')),
+                  },
                   typeof SessionProvider === 'function' && typeof renderSlot === 'function'
                     ? h(SessionProvider, { session: execTarget.reference }, renderSlot('projects.conversation', {}))
                     : h('div', { className: 'pj-empty' }, t('workerChatFailed')),
@@ -4386,7 +4673,11 @@ ${SHARED_CSS}${DISPATCH_RULES}
                 thread
                   ? h(
                       EmbeddedBoundary,
-                      { fallback: h('div', { className: 'pj-empty' }, t('coordinatorChatFailed')) },
+                      {
+                        key: thread.sessionId,
+                        sessionId: thread.sessionId,
+                        fallback: h('div', { className: 'pj-empty' }, t('coordinatorChatFailed')),
+                      },
                       typeof SessionProvider === 'function' && typeof renderSlot === 'function'
                         ? h(SessionProvider, { session: thread.reference }, renderSlot('projects.conversation', {}))
                         : h('div', { className: 'pj-empty' }, t('coordinatorChatFailed')),
@@ -4883,6 +5174,84 @@ ${SHARED_CSS}${DISPATCH_RULES}
               ]
             : null,
         }),
+        // Permanent deletion is the topmost dialog, opened from the danger
+        // zone inside settings. The confirmation is typed, not a second click:
+        // the destructive button stays disabled until the exact name matches.
+        h(Modal, {
+          open: deleteProjectOpen && Boolean(project),
+          titleId: 'pj-delete-project-title',
+          title: t('deleteProjectSection'),
+          closeLabel: t('close'),
+          onClose: closeDeleteProject,
+          maskClose: !busy,
+          returnFocusRef: deleteProjectTrigger,
+          className: 'pj-modal-form',
+          footer: project
+            ? [
+                h(
+                  'button',
+                  {
+                    key: 'cancel',
+                    className: 'pj-btn pj-modal-action',
+                    type: 'button',
+                    disabled: busy,
+                    onClick: closeDeleteProject,
+                  },
+                  t('cancel'),
+                ),
+                h(
+                  'button',
+                  {
+                    key: 'delete',
+                    className: 'pj-btn pj-btn-danger-fill pj-modal-action',
+                    type: 'button',
+                    disabled: busy || deleteProjectName.trim() !== project.name,
+                    onClick: deleteProject,
+                  },
+                  t('deleteProjectConfirm'),
+                ),
+              ]
+            : null,
+          children: project
+            ? [
+                h('div', { key: 'warning', className: 'pj-delete-warning', role: 'alert' }, t('deleteProjectHint')),
+                h('div', { key: 'sessions', className: 'pj-hint' }, t('deleteProjectSessionHint')),
+                h(
+                  'div',
+                  { key: 'target', className: 'pj-field' },
+                  h('span', { className: 'pj-label' }, t('deleteProjectTarget')),
+                  h('div', { className: 'pj-delete-name' }, project.name),
+                ),
+                h(
+                  'label',
+                  { key: 'name', className: 'pj-field' },
+                  h('span', { className: 'pj-label' }, t('deleteProjectNameLabel')),
+                  h('input', {
+                    className: 'pj-input',
+                    type: 'text',
+                    value: deleteProjectName,
+                    disabled: busy,
+                    autoComplete: 'off',
+                    spellCheck: false,
+                    placeholder: project.name,
+                    'aria-label': t('deleteProjectNameLabel'),
+                    'data-pj-modal-autofocus': '',
+                    onChange: (event) => {
+                      setDeleteProjectName(event.target.value)
+                      if (deleteProjectError) setDeleteProjectError('')
+                    },
+                  }),
+                  h('span', { className: 'pj-hint' }, t('deleteProjectConfirmHint')),
+                ),
+                deleteProjectError &&
+                  h(
+                    'div',
+                    { key: 'error', className: 'pj-error', role: 'alert' },
+                    deleteProjectError,
+                  ),
+              ]
+            : null,
+        }),
       )
     }
 
@@ -4927,77 +5296,143 @@ ${SHARED_CSS}${DISPATCH_RULES}
           return true
         }
 
+        // The embedded Conversation shares the Host's content factory, whose
+        // hero workspace picker asks the owner to resolve and adopt a Workspace's
+        // blank Session. Delegate to the built-in Workspace navigation so the
+        // pick reveals that Session in main and adopts it in the same step.
+        const openWorkspace = (workspaceId, adopt) => {
+          const workspace = ctx.get('uiWorkspace')
+          if (!workspace || typeof workspace.openWorkspace !== 'function') {
+            return Promise.reject(new Error(translate('sessionUnavailable')))
+          }
+          try {
+            return Promise.resolve(workspace.openWorkspace(workspaceId, adopt))
+          } catch (error) {
+            return Promise.reject(error)
+          }
+        }
+
         // One coordinator Session per project, retained by this page and shown
-        // in the embedded conversation instead of navigating away.
+        // in the embedded conversation instead of navigating away. The
+        // `conversation` facet is required for the Conversation UI to assemble
+        // and follow the Session while only this embedded view retains it.
+        // DSH has no public Session delete, so a newly created Session that
+        // failed its first start can only be archived out of the sidebar. This
+        // is best-effort cleanup and must never replace the original error.
+        const archiveOrphanSession = async (sessionId) => {
+          const workspace = ctx.get('uiWorkspace')
+          if (!workspace || typeof workspace.archiveSession !== 'function') return false
+          try {
+            await workspace.archiveSession(sessionId, { stopActivity: true })
+            return true
+          } catch {
+            return false
+          }
+        }
         const threadApi = {
           restoreSession(sessionId) {
             return restoreSession(sessionId)
           },
           async ensure(project, prompt, options = {}) {
             const sessions = ctx.get('sessions')
-            if (!sessions || typeof sessions.create !== 'function') {
+            if (
+              !sessions
+              || typeof sessions.create !== 'function'
+              || typeof sessions.retain !== 'function'
+            ) {
               throw new Error(translate('sessionUnavailable'))
             }
             const existing = typeof project.coordinatorSessionId === 'string' ? project.coordinatorSessionId : ''
             let sessionId = existing
             let created = false
+            let createdSessionId = ''
+            let delivered = false
             let reference
-            if (sessionId) {
-              try {
-                reference = sessions.retain(sessionId, { source: 'projects' })
-                await reference.ready
-              } catch {
-                // The saved Session is gone: start a fresh coordinator.
-                reference = undefined
-                sessionId = ''
-              }
-            }
-            if (!sessionId) {
-              // The caller asked for an existing Session only (the page's
-              // auto-open path): a stale id reports "nothing to open" instead of
-              // creating one behind the user's back.
-              if (options.create === false) return null
-              sessionId = await sessions.create(project.workspace ? { cwd: project.workspace } : {})
-              created = true
-              reference = sessions.retain(sessionId, { source: 'projects' })
-              await reference.ready
-            }
-            // Bind the Session to the project *before* the first prompt. The
-            // Host's `projects:coordinator` system prompt section finds the
-            // project by this id, so the first assembly has to see it; a Session
-            // that is already bound needs no write.
-            const bind = {}
-            if (existing !== sessionId) bind.coordinatorSessionId = sessionId
-            if (Object.keys(bind).length > 0) {
-              await api(`/projects/${project.id}`, { method: 'PATCH', body: JSON.stringify(bind) })
-            }
-            // The board snapshot is sent once, when the Session is created. The
-            // rules are not in it: they live in the system prompt, which the
-            // Host re-renders on every step, so an existing Session needs no
-            // message at all — not even after a plugin upgrade.
-            if (created) {
-              const result = await reference.binding.session.prompt([{ type: 'text', text: prompt }], 'queue')
-              if (!result || result.ok !== true) {
-                reference.release()
-                // The Session exists but never got its board message. Unbind it
-                // so the next start creates a fresh coordinator instead of
-                // opening an empty Session that looks started.
-                if (bind.coordinatorSessionId) {
-                  try {
-                    await api(`/projects/${project.id}`, {
-                      method: 'PATCH',
-                      body: JSON.stringify({ coordinatorSessionId: '' }),
-                    })
-                  } catch {
-                    // The original failure is the one worth reporting.
+            let bindAttempted = false
+            try {
+              if (sessionId) {
+                try {
+                  reference = sessions.retain(sessionId, { source: 'projects', facets: { conversation: true } })
+                  await reference.ready
+                } catch {
+                  // The saved Session is gone: start a fresh coordinator.
+                  if (reference && typeof reference.release === 'function') {
+                    try {
+                      reference.release()
+                    } catch {
+                      // Releasing the failed attempt is best-effort.
+                    }
                   }
+                  reference = undefined
+                  sessionId = ''
                 }
-                throw new Error(
-                  (result && result.error && result.error.message) || translate('promptRejected'),
-                )
               }
+              if (!sessionId) {
+                // The caller asked for an existing Session only (the page's
+                // auto-open path): a stale id reports "nothing to open" instead of
+                // creating one behind the user's back.
+                if (options.create === false) return null
+                sessionId = await sessions.create(project.workspace ? { cwd: project.workspace } : {})
+                created = true
+                createdSessionId = sessionId
+                reference = sessions.retain(sessionId, { source: 'projects', facets: { conversation: true } })
+                await reference.ready
+              }
+              // Bind the Session to the project *before* the first prompt. The
+              // Host's `projects:coordinator` system prompt section finds the
+              // project by this id, so the first assembly has to see it; a Session
+              // that is already bound needs no write.
+              const bind = {}
+              if (existing !== sessionId) bind.coordinatorSessionId = sessionId
+              if (Object.keys(bind).length > 0) {
+                bindAttempted = true
+                await api(`/projects/${project.id}`, { method: 'PATCH', body: JSON.stringify(bind) })
+              }
+              // The board snapshot is sent once, when the Session is created. The
+              // rules are not in it: they live in the system prompt, which the
+              // Host re-renders on every step, so an existing Session needs no
+              // message at all — not even after a plugin upgrade.
+              if (created) {
+                const result = await reference.binding.session.prompt([{ type: 'text', text: prompt }], 'queue')
+                if (!result || result.ok !== true) {
+                  throw new Error(
+                    (result && result.error && result.error.message) || translate('promptRejected'),
+                  )
+                }
+                delivered = true
+              }
+              return { sessionId, reference, created }
+            } catch (error) {
+              // A half-started coordinator must not hold a Session open or
+              // leave its binding behind for the next page load.
+              if (reference && typeof reference.release === 'function') {
+                try {
+                  reference.release()
+                } catch {
+                  // The original failure is the one worth reporting.
+                }
+              }
+              let bindingRestored = false
+              if (bindAttempted) {
+                try {
+                  await api(`/projects/${project.id}`, {
+                    method: 'PATCH',
+                    body: JSON.stringify({ coordinatorSessionId: existing }),
+                  })
+                  bindingRestored = true
+                } catch {
+                  // Rollback is best-effort; the original failure wins.
+                }
+              }
+              // Archive only a Session this call created, before any prompt was
+              // confirmed delivered, and only once the project no longer points
+              // at it. A failed rollback may leave the binding on the new id.
+              const unreferenced = bindAttempted ? bindingRestored : existing !== sessionId
+              if (created && createdSessionId && !delivered && unreferenced) {
+                await archiveOrphanSession(createdSessionId)
+              }
+              throw error
             }
-            return { sessionId, reference, created }
           },
           retainWorker(childSessionId, parentSessionId) {
             const sessions = ctx.get('sessions')
@@ -5008,13 +5443,13 @@ ${SHARED_CSS}${DISPATCH_RULES}
               try {
                 return sessions.retain(
                   { parentSessionId, childSessionId, mode: 'continuable' },
-                  { source: 'projects' },
+                  { source: 'projects', facets: { conversation: true } },
                 )
               } catch {
                 // Fall back to the plain identity when the address is stale.
               }
             }
-            return sessions.retain(childSessionId, { source: 'projects' })
+            return sessions.retain(childSessionId, { source: 'projects', facets: { conversation: true } })
           },
         }
 
@@ -5043,7 +5478,13 @@ ${SHARED_CSS}${DISPATCH_RULES}
           ),
         )
         ctx.slots.inject('projects.conversation', () =>
-          ctx.slots.register({ name: 'projects.conversation' }, EmbeddedConversation),
+          ctx.slots.register(
+            {
+              name: 'projects.conversation',
+              inject: () => ({ onWorkspaceSelected: openWorkspace }),
+            },
+            (props) => h(EmbeddedConversation, { ...props, translate }),
+          ),
         )
         // A dispatch call renders as a compact card in the conversation itself,
         // so the subtask appears the moment the coordinator dispatches it rather

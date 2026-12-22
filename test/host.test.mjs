@@ -9,7 +9,8 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import fsPromises, { mkdir, mkdtemp, open, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
@@ -215,6 +216,7 @@ test('registers the route and every tool', () => {
     [
       'projects_add_task',
       'projects_create',
+      'projects_delete',
       'projects_dispatch',
       'projects_get',
       'projects_list',
@@ -529,6 +531,10 @@ test('a project write fsyncs the temporary file and leaves it 0600', async () =>
   // only seam over the imported binding. The patch window is one request.
   const probe = await open(file, 'r')
   const prototype = Object.getPrototypeOf(probe)
+  // Close the probe before the write. Windows refuses to rename over a file
+  // that still has an open handle, and the handle is only needed to reach the
+  // prototype (the Host opens and closes its own handle for the write).
+  await probe.close()
   const originalSync = prototype.sync
   let syncs = 0
   prototype.sync = async function (...args) {
@@ -540,7 +546,6 @@ test('a project write fsyncs the temporary file and leaves it 0600', async () =>
     assert.equal(patched.status, 200)
   } finally {
     prototype.sync = originalSync
-    await probe.close()
   }
 
   assert.ok(syncs >= 1, 'the write flushes the temporary file before the rename')
@@ -1776,10 +1781,16 @@ test('concurrent appends to different files all land', async () => {
       assert.equal(body.split(`${name}-MARK-${index}`).length - 1, 1, `${name} kept MARK-${index}`)
     }
   }
-  // The tool's index reads the directory, so it lists every file even though
-  // concurrent writers each regenerated MEMORY.md from their own snapshot.
+  // Writers serialize on the project, so the stored index is regenerated from
+  // the latest directory contents and does not drop concurrent additions.
   const index = await call('projects_memory', { project_id: projectId, action: 'index' })
   for (const name of names) assert.match(index, new RegExp(`· ${name} — `))
+  const storedIndex = await readFile(
+    join(home, 'projects', projectId, 'memory', 'MEMORY.md'),
+    'utf8',
+  )
+  for (const name of names) assert.ok(storedIndex.includes(name), `MEMORY.md on disk lists ${name}`)
+  assert.equal((await readdir(join(home, 'projects', projectId, 'memory'))).some((entry) => entry.endsWith('.tmp')), false)
 })
 
 test('the memory write lock is per file: a different file is never blocked', async () => {
@@ -3442,6 +3453,16 @@ function escapeRegExp(value) {
 }
 
 /**
+ * Compare a path from git's porcelain output with a filesystem path. Git uses
+ * forward slashes on every platform, while `realpath` on Windows uses
+ * backslashes; Windows paths are also case-insensitive.
+ */
+function pathKey(value) {
+  const normalized = value.replace(/\\/g, '/')
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+/**
  * A real repository with one commit. `gitignore: null` leaves the pool
  * unignored, which is the pollution case dispatch must refuse; `commit: false`
  * leaves HEAD unborn, which is the real git failure the cleanup path must
@@ -3569,7 +3590,13 @@ test('worktree isolation creates a branch and a checkout and points the worker a
   assert.equal((await git(expectedPath, 'rev-parse', '--abbrev-ref', 'HEAD')).stdout, expectedBranch)
   assert.equal(await gitFails(repo, 'show-ref', '--verify', '--quiet', `refs/heads/${expectedBranch}`), false)
   const listed = await git(repo, 'worktree', 'list', '--porcelain')
-  assert.match(listed.stdout, new RegExp(escapeRegExp(await realpath(expectedPath))))
+  const listedWorktrees = listed.stdout.split(/\r?\n/)
+    .filter((line) => line.startsWith('worktree '))
+    .map((line) => pathKey(line.slice('worktree '.length)))
+  assert.ok(
+    listedWorktrees.includes(pathKey(await realpath(expectedPath))),
+    `git lists the checkout at ${await realpath(expectedPath)}: ${listed.stdout}`,
+  )
 
   const task = await boardTask(projectId, taskId)
   assert.equal(task.branch, expectedBranch)
@@ -3937,4 +3964,1256 @@ test('changing the task model starts a fresh session instead of continuing the o
   const task = detail.body.project.tasks.find((candidate) => candidate.id === taskId)
   assert.equal(task.childSessionId, 'child-session-route-2')
   assert.deepEqual(task.childRoute, { model: 'gamma/gamma-large', agentPreset: '', effort: '' })
+})
+
+// ---------------------------------------------------------------------------
+// Concurrency, storage failure, and lifecycle regressions
+
+/**
+ * Replace the fs/promises rename used by host/index.js for one test. The host
+ * imports named bindings from ESM, so syncBuiltinESMExports is required for
+ * monkey-patching the default module object to reach those bindings.
+ */
+async function withRenameHook(hook, run) {
+  const original = fsPromises.rename
+  fsPromises.rename = async (from, to) => hook(from, to, original)
+  syncBuiltinESMExports()
+  try {
+    return await run()
+  } finally {
+    fsPromises.rename = original
+    syncBuiltinESMExports()
+  }
+}
+
+function renameFailure(code, from, to) {
+  const error = new Error('simulated ' + code + ' renaming ' + from + ' to ' + to)
+  error.code = code
+  return error
+}
+
+test('concurrent task additions are serialized instead of losing rows', async () => {
+  const projectId = await newProject('Concurrent task rows')
+  const count = 12
+  await Promise.all(
+    Array.from({ length: count }, (_, index) => call('projects_add_task', {
+      project_id: projectId,
+      title: 'Parallel task ' + index,
+    })),
+  )
+  const detail = await request('GET', '/projects-api/projects/' + projectId)
+  assert.equal(detail.status, 200)
+  assert.equal(detail.body.project.tasks.length, count)
+  assert.deepEqual(
+    detail.body.project.tasks.map((task) => task.title).sort(),
+    Array.from({ length: count }, (_, index) => 'Parallel task ' + index).sort(),
+  )
+})
+
+test('concurrent project edits do not overwrite each other', async () => {
+  const projectId = await newProject('Concurrent project fields')
+  const responses = await Promise.all([
+    request('PATCH', '/projects-api/projects/' + projectId, { name: 'Renamed concurrently' }),
+    request('PATCH', '/projects-api/projects/' + projectId, { goal: 'The edited goal survives.' }),
+    request('PATCH', '/projects-api/projects/' + projectId, { workspace: '/tmp/concurrent-workspace' }),
+    request('PATCH', '/projects-api/projects/' + projectId, { concurrency: 5 }),
+    request('PATCH', '/projects-api/projects/' + projectId, { autonomy: 'manual' }),
+  ])
+  for (const response of responses) assert.equal(response.status, 200, JSON.stringify(response.body))
+  const stored = JSON.parse(await readFile(join(home, 'projects', projectId, 'project.json'), 'utf8'))
+  assert.equal(stored.name, 'Renamed concurrently')
+  assert.equal(stored.goal, 'The edited goal survives.')
+  assert.equal(stored.workspace, '/tmp/concurrent-workspace')
+  assert.equal(stored.concurrency, 5)
+  assert.equal(stored.autonomy, 'manual')
+})
+
+test('concurrent dispatches cannot both pass the concurrency gate', async () => {
+  const projectId = await newProject('Concurrent dispatches')
+  const createdProject = await request('PATCH', '/projects-api/projects/' + projectId, { concurrency: 1 })
+  assert.equal(createdProject.status, 200)
+  const added = await call('projects_add_task', { project_id: projectId, title: 'Only one worker' })
+  const taskId = added.match(/t-[0-9a-f]{8}/)[0]
+  const before = activations.length
+  fakeSubagents.nextChildId = 'child-session-dispatch-race'
+  const [first, second] = await Promise.all([
+    call('projects_dispatch', { project_id: projectId, task_id: taskId }),
+    call('projects_dispatch', { project_id: projectId, task_id: taskId }),
+  ])
+  assert.equal(activations.length, before + 1, 'one of the two calls must observe the newly running worker')
+  const answers = [first, second]
+  assert.equal(answers.filter((answer) => /^Dispatched task/.test(answer)).length, 1, JSON.stringify(answers))
+  const detail = await request('GET', '/projects-api/projects/' + projectId)
+  assert.equal(detail.body.project.tasks.find((task) => task.id === taskId).status, 'running')
+})
+
+test('a failed atomic rename leaves the old file intact, removes its temp file, and hides the internal error', async () => {
+  const projectId = await newProject('Atomic rename failure')
+  const file = join(home, 'projects', projectId, 'project.json')
+  const before = await readFile(file, 'utf8')
+  let warns = []
+  const originalWarn = console.warn
+  let response
+  console.warn = (...args) => { warns.push(args.join(' ')) }
+  try {
+    await withRenameHook(async (from, to) => {
+      if (to === file) throw renameFailure('EIO', from, to)
+      throw new Error('unexpected rename from ' + from + ' to ' + to)
+    }, async () => {
+      response = await request('PATCH', '/projects-api/projects/' + projectId, { goal: 'This must not be stored.' })
+    })
+  } finally {
+    console.warn = originalWarn
+  }
+  assert.equal(response.status, 500)
+  assert.match(response.body.error, /^internal_error$/)
+  assert.match(response.body.requestId, /^[0-9a-f]{12}$/)
+  assert.deepEqual(Object.keys(response.body).sort(), ['error', 'requestId'])
+  assert.equal(JSON.stringify(response.body).includes('simulated'), false)
+  assert.equal(JSON.stringify(response.body).includes('project.json'), false, 'the response does not expose server paths')
+  assert.equal(await readFile(file, 'utf8'), before, 'the old project file is untouched')
+  const entries = await readdir(join(home, 'projects', projectId))
+  assert.equal(entries.some((entry) => entry.endsWith('.tmp')), false, 'the failed temp file is cleaned up')
+  assert.ok(warns.some((line) => line.includes(response.body.requestId) && line.includes('simulated EIO')), 'the server log keeps the request id and the underlying error')
+})
+
+test('atomic rename retries transient Windows contention and then succeeds', async () => {
+  const projectId = await newProject('Transient rename contention')
+  const file = join(home, 'projects', projectId, 'project.json')
+  let refusals = 0
+  let response
+  await withRenameHook(async (from, to, original) => {
+    if (to === file && refusals < 2) {
+      refusals += 1
+      throw renameFailure('EPERM', from, to)
+    }
+    return original(from, to)
+  }, async () => {
+    response = await request('PATCH', '/projects-api/projects/' + projectId, { goal: 'The retried rename lands.' })
+  })
+  assert.equal(refusals, 2)
+  assert.equal(response.status, 200, JSON.stringify(response.body))
+  const stored = JSON.parse(await readFile(file, 'utf8'))
+  assert.equal(stored.goal, 'The retried rename lands.')
+  const entries = await readdir(join(home, 'projects', projectId))
+  assert.equal(entries.some((entry) => entry.endsWith('.tmp')), false)
+})
+
+test('a continued task is recorded as running before its message is delivered', async () => {
+  const { projectId, taskId } = await boardWithTask('Report the second stage', 'Research it first.')
+  await runFirstStage(projectId, taskId, 'child-session-persist', 'The first stage is done.')
+  const before = await boardTask(projectId, taskId)
+  await call('projects_update_task', {
+    project_id: projectId,
+    task_id: taskId,
+    append_brief: 'Now write the report.',
+  })
+  const originalSend = fakeSubagents.sendMessage
+  let whileSending = null
+  let deliveries = 0
+  fakeSubagents.sendMessage = async function (...args) {
+    deliveries += 1
+    const raw = await readFile(join(home, 'projects', projectId, 'project.json'), 'utf8')
+    whileSending = JSON.parse(raw).tasks.find((task) => task.id === taskId)
+    return originalSend.apply(fakeSubagents, args)
+  }
+  try {
+    const dispatched = await call('projects_dispatch', {
+      project_id: projectId,
+      task_id: taskId,
+      note: 'Include a short summary.',
+    })
+    assert.match(dispatched, /^Continued task/)
+  } finally {
+    fakeSubagents.sendMessage = originalSend
+  }
+  assert.equal(deliveries, 1)
+  assert.ok(whileSending, 'the project on disk was readable during delivery')
+  assert.equal(whileSending.status, 'running', 'a crash during delivery must not leave the task looking settled')
+  assert.equal(whileSending.finishedAt, undefined)
+  assert.equal(whileSending.stopReason, undefined)
+  assert.equal(whileSending.output, '')
+  assert.equal(whileSending.pendingNotes, undefined, 'the follow-up was moved into the brief before sending')
+  assert.ok(whileSending.startedAt >= before.startedAt)
+  assert.match(whileSending.brief, /Now write the report\./)
+  assert.match(workerMessages.at(-1).content[0].text, /Include a short summary\./, 'the one-off dispatch note is in the delivered prompt')
+})
+
+test('a refused continuation restores the settled task and a failed fresh start preserves it', async () => {
+  const { projectId, taskId } = await boardWithTask('Refused continuation', 'First stage instructions.')
+  await runFirstStage(projectId, taskId, 'child-session-refused', 'The first stage output.')
+  await call('projects_update_task', {
+    project_id: projectId,
+    task_id: taskId,
+    append_brief: 'Second stage instructions.',
+  })
+  const file = join(home, 'projects', projectId, 'project.json')
+  const before = await boardTask(projectId, taskId)
+  const originalSend = fakeSubagents.sendMessage
+  const originalStart = fakeSubagents.startActivation
+  let seenByFreshStart = null
+  fakeSubagents.sendMessage = async () => { throw new Error('worker session was archived') }
+  fakeSubagents.startActivation = async (spec) => {
+    activations.push(spec)
+    const raw = await readFile(file, 'utf8')
+    seenByFreshStart = JSON.parse(raw).tasks.find((task) => task.id === taskId)
+    throw new Error('fresh worker stopped by the test')
+  }
+  try {
+    await assert.rejects(
+      () => call('projects_dispatch', {
+        project_id: projectId,
+        task_id: taskId,
+        note: 'Try the next stage.',
+      }),
+      /Could not start the worker: fresh worker stopped by the test/,
+    )
+  } finally {
+    fakeSubagents.sendMessage = originalSend
+    fakeSubagents.startActivation = originalStart
+  }
+  assert.deepEqual(seenByFreshStart, before, 'the rollback is durable before the fresh worker starts')
+  assert.deepEqual(await boardTask(projectId, taskId), before, 'a failed fresh start leaves the stored task untouched')
+})
+
+test('a continuation that cannot be recorded is never delivered or replaced by a fresh worker', async () => {
+  const { projectId, taskId } = await boardWithTask('Unrecorded continuation', 'First stage instructions.')
+  await runFirstStage(projectId, taskId, 'child-session-unrecorded', 'The first stage output.')
+  const file = join(home, 'projects', projectId, 'project.json')
+  const before = await boardTask(projectId, taskId)
+  const originalSend = fakeSubagents.sendMessage
+  const originalStart = fakeSubagents.startActivation
+  let sends = 0
+  let starts = 0
+  fakeSubagents.sendMessage = async () => {
+    sends += 1
+    throw new Error('delivery must not be attempted')
+  }
+  fakeSubagents.startActivation = async () => {
+    starts += 1
+    throw new Error('a fresh worker must not be started')
+  }
+  try {
+    await withRenameHook(async (from, to) => {
+      if (to === file) throw renameFailure('EIO', from, to)
+      throw new Error('unexpected rename from ' + from + ' to ' + to)
+    }, async () => {
+      await assert.rejects(
+        () => call('projects_dispatch', { project_id: projectId, task_id: taskId, note: 'Next stage.' }),
+        /could not be recorded before delivery: simulated EIO/,
+      )
+    })
+  } finally {
+    fakeSubagents.sendMessage = originalSend
+    fakeSubagents.startActivation = originalStart
+  }
+  assert.equal(sends, 0, 'no message is handed off while the running state is not durable')
+  assert.equal(starts, 0, 'a storage failure is not reported as a stale continuation that may start a new session')
+  assert.deepEqual(await boardTask(projectId, taskId), before)
+})
+
+test('worker settlement is observed when subagents mounts after the plugin', async () => {
+  const lateListeners = new Map()
+  const lateCtx = {
+    effect(fn) { return fn() },
+    inject() {},
+    get() { return undefined },
+    on(name, listener) {
+      lateListeners.set(name, listener)
+      return () => lateListeners.delete(name)
+    },
+    webServer: { register() { return undefined } },
+    tools: { register() { return undefined } },
+  }
+  plugin.apply(lateCtx)
+  const settle = lateListeners.get('subagent/end')
+  assert.equal(typeof settle, 'function', 'the subscription does not depend on subagents being present at apply time')
+  const { projectId, taskId } = await boardWithTask('Late subagent service', 'Wait for the service to mount.')
+  const childId = 'child-session-late-mount'
+  fakeSubagents.nextChildId = childId
+  const dispatched = await call('projects_dispatch', { project_id: projectId, task_id: taskId })
+  assert.match(dispatched, /^Dispatched task/)
+  let task = await boardTask(projectId, taskId)
+  assert.equal(task.status, 'running')
+  settle({
+    id: childId,
+    parentSessionId: 'lead-session',
+    provider: 'spawn',
+    stopReason: 'completed',
+    lastAssistantMessage: [{ type: 'text', text: 'Settled after the late mount.' }],
+  })
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    task = await boardTask(projectId, taskId)
+    if (task.status === 'review' && task.output) break
+    await new Promise((resolve) => setTimeout(resolve, 20))
+  }
+  assert.equal(task.status, 'review')
+  assert.equal(task.output, 'Settled after the late mount.')
+  assert.ok(task.finishedAt)
+})
+
+test('the restore route only restores sessions recorded on a project', async () => {
+  const projectId = await newProject('Restore ownership')
+  const registry = createRegistry()
+  const previousRegistry = fakeWorkspaceRegistry
+  fakeWorkspaceRegistry = registry
+  const coordinatorId = 'coordinator-restore-owned'
+  const childId = 'child-session-restore-owned'
+  try {
+    const patched = await request('PATCH', '/projects-api/projects/' + projectId, { coordinatorSessionId: coordinatorId })
+    assert.equal(patched.status, 200)
+    const added = await call('projects_add_task', { project_id: projectId, title: 'Restorable worker' })
+    const taskId = added.match(/t-[0-9a-f]{8}/)[0]
+    fakeSubagents.nextChildId = childId
+    const dispatched = await call('projects_dispatch', { project_id: projectId, task_id: taskId })
+    assert.match(dispatched, /^Dispatched task/)
+    const refused = await request('POST', '/projects-api/sessions/restore', { sessionId: 'session-owned-by-someone-else' })
+    assert.equal(refused.status, 404)
+    assert.equal(refused.body.error, 'session_not_found')
+    assert.equal(registry.calls.length, 0, 'an unowned session is never passed to the workspace registry')
+    const coordinator = await request('POST', '/projects-api/sessions/restore', { sessionId: coordinatorId })
+    assert.equal(coordinator.status, 200)
+    assert.deepEqual(coordinator.body, { restored: true })
+    const worker = await request('POST', '/projects-api/sessions/restore', { sessionId: childId })
+    assert.equal(worker.status, 200)
+    assert.deepEqual(worker.body, { restored: true })
+    assert.deepEqual(registry.calls, [
+      { sessionId: coordinatorId, unarchive: true },
+      { sessionId: childId, unarchive: true },
+    ])
+  } finally {
+    fakeWorkspaceRegistry = previousRegistry
+  }
+})
+
+test('memory files with CRLF frontmatter keep their metadata', async () => {
+  const projectId = await newProject('CRLF memory')
+  const dir = join(home, 'projects', projectId, 'memory')
+  await mkdir(dir, { recursive: true })
+  const raw = '---\r\nname: crlf-runbook\r\ndescription: Windows line endings\r\ntype: runbook\r\nmodified: 2026-01-02T03:04:05.000Z\r\n---\r\n\r\nFirst body line.\r\nSecond body line.\r\n'
+  await writeFile(join(dir, 'crlf-runbook.md'), raw)
+  const response = await request('GET', '/projects-api/projects/' + projectId + '/memory/crlf-runbook')
+  assert.equal(response.status, 200)
+  assert.equal(response.body.name, 'crlf-runbook')
+  assert.equal(response.body.description, 'Windows line endings')
+  assert.equal(response.body.type, 'runbook')
+  assert.equal(response.body.modified, '2026-01-02T03:04:05.000Z')
+  assert.equal(response.body.text, 'First body line.\nSecond body line.')
+  const detail = await request('GET', '/projects-api/projects/' + projectId)
+  assert.equal(detail.status, 200)
+  const listed = detail.body.memory.files.find((file) => file.name === 'crlf-runbook')
+  assert.ok(listed)
+  assert.equal(listed.description, 'Windows line endings')
+  assert.equal(listed.type, 'runbook')
+})
+
+test('a project file above the task ceiling fails loudly instead of dropping rows', async () => {
+  const projectId = 'p-2e7a9c41'
+  const dir = join(home, 'projects', projectId)
+  await mkdir(dir, { recursive: true })
+  const original = {
+    version: 1,
+    id: projectId,
+    name: 'Overfull board',
+    goal: '',
+    workspace: '',
+    autonomy: 'auto',
+    concurrency: 2,
+    archived: false,
+    createdAt: 1,
+    updatedAt: 1,
+    tasks: Array.from({ length: 201 }, (_, index) => ({
+      id: 't-' + String(index + 1).padStart(8, '0'),
+      title: 'Task ' + (index + 1),
+      brief: '',
+      status: 'queued',
+    })),
+  }
+  const raw = JSON.stringify(original, null, 2) + '\n'
+  const file = join(dir, 'project.json')
+  await writeFile(file, raw)
+  const detail = await request('GET', '/projects-api/projects/' + projectId)
+  assert.equal(detail.status, 500)
+  assert.deepEqual(detail.body, { error: 'project_too_many_tasks' })
+  assert.equal(await readFile(file, 'utf8'), raw, 'the oversized project is not silently rewritten')
+  const list = await request('GET', '/projects-api/projects')
+  assert.equal(list.status, 200)
+  assert.equal(list.body.projects.some((project) => project.id === projectId), false, 'an unreadable board is not advertised as truncated')
+})
+
+// ---------------------------------------------------------------------------
+// Catalog and listing performance regressions.
+
+/** Replace one fs/promises call for a single test, then restore the ESM binding. */
+async function withFsCallHook(name, hook, run) {
+  const original = fsPromises[name]
+  fsPromises[name] = function (...args) {
+    return hook(args, original)
+  }
+  syncBuiltinESMExports()
+  try {
+    return await run()
+  } finally {
+    fsPromises[name] = original
+    syncBuiltinESMExports()
+  }
+}
+
+async function waitForCondition(check, message) {
+  for (let attempt = 0; attempt < 300; attempt += 1) {
+    const found = await check()
+    if (found) return found
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  assert.fail(message)
+}
+
+test('the model catalog queries providers concurrently and preserves their order', async () => {
+  let active = 0
+  let peak = 0
+  let timedOut = false
+  let waiters = []
+  let failsafe
+  fakeLlm = {
+    listProviders: () => ['ordered-a', 'ordered-b', 'ordered-c'].map((id) => ({ id })),
+    listModels(provider) {
+      active += 1
+      peak = Math.max(peak, active)
+      return new Promise((resolve) => {
+        const done = () => {
+          active -= 1
+          resolve([{ id: provider + '-model' }])
+        }
+        if (timedOut) {
+          done()
+          return
+        }
+        waiters.push(done)
+        if (waiters.length === 1) {
+          // A serial implementation can never reach three; release it so the
+          // assertion below fails instead of hanging the suite.
+          failsafe = setTimeout(() => {
+            timedOut = true
+            const releases = waiters.splice(0)
+            for (const release of releases) release()
+          }, 500)
+        }
+        if (waiters.length === 3) {
+          clearTimeout(failsafe)
+          const releases = waiters.splice(0)
+          for (const release of releases) release()
+        }
+      })
+    },
+  }
+  fakePresets = undefined
+  try {
+    const answer = await request('GET', '/projects-api/models')
+    assert.equal(answer.status, 200)
+    assert.equal(timedOut, false, 'all providers must start before the first one is allowed to finish')
+    assert.equal(peak, 3, 'every provider catalog is queried at the same time')
+    assert.deepEqual(
+      answer.body.models.map((entry) => entry.id),
+      ['ordered-a/ordered-a-model', 'ordered-b/ordered-b-model', 'ordered-c/ordered-c-model'],
+    )
+    assert.equal(answer.body.enumerable, true)
+  } finally {
+    clearTimeout(failsafe)
+    fakeLlm = undefined
+    fakePresets = undefined
+  }
+})
+
+test('the model catalog caches each provider and retries a failed one after the short TTL', async () => {
+  const realNow = Date.now
+  const base = realNow()
+  let offset = 0
+  Date.now = () => base + offset
+  const calls = { healthy: 0, flaky: 0 }
+  fakeLlm = {
+    listProviders: () => [{ id: 'ttl-healthy' }, { id: 'ttl-flaky' }],
+    async listModels(provider) {
+      if (provider === 'ttl-flaky') {
+        calls.flaky += 1
+        if (calls.flaky === 1) throw new Error('temporary catalog outage')
+        return [{ id: 'recovered-model' }]
+      }
+      calls.healthy += 1
+      return [{ id: 'cached-model' }]
+    },
+  }
+  fakePresets = undefined
+  try {
+    let answer = await request('GET', '/projects-api/models')
+    assert.equal(answer.status, 200)
+    assert.deepEqual(answer.body.models.map((entry) => entry.id), ['ttl-healthy/cached-model'])
+    assert.deepEqual(calls, { healthy: 1, flaky: 1 })
+
+    answer = await request('GET', '/projects-api/models')
+    assert.deepEqual(answer.body.models.map((entry) => entry.id), ['ttl-healthy/cached-model'])
+    assert.deepEqual(calls, { healthy: 1, flaky: 1 }, 'both the healthy catalog and the failure are cached')
+
+    offset = 4_999
+    answer = await request('GET', '/projects-api/models')
+    assert.deepEqual(calls, { healthy: 1, flaky: 1 }, 'the failure remains cached just before five seconds')
+
+    offset = 5_001
+    answer = await request('GET', '/projects-api/models')
+    assert.equal(answer.status, 200)
+    assert.deepEqual(answer.body.models.map((entry) => entry.id), ['ttl-healthy/cached-model', 'ttl-flaky/recovered-model'])
+    assert.deepEqual(calls, { healthy: 1, flaky: 2 }, 'only the failed provider is retried; the healthy one keeps its sixty-second hit')
+
+    answer = await request('GET', '/projects-api/models')
+    assert.deepEqual(answer.body.models.map((entry) => entry.id), ['ttl-healthy/cached-model', 'ttl-flaky/recovered-model'])
+    assert.deepEqual(calls, { healthy: 1, flaky: 2 }, 'the recovered catalog is cached in turn')
+  } finally {
+    Date.now = realNow
+    fakeLlm = undefined
+    fakePresets = undefined
+  }
+})
+
+test('the model catalog bounds metadata lookups and reuses them per route', async () => {
+  const models = Array.from({ length: 9 }, (_, index) => ({ id: 'bounded-model-' + index }))
+  let catalogCalls = 0
+  let metadataCalls = 0
+  let active = 0
+  let peak = 0
+  fakeLlm = {
+    listProviders: () => [{ id: 'bounded-provider' }],
+    async listModels() {
+      catalogCalls += 1
+      return models
+    },
+    async resolveModelInfo(provider, model) {
+      metadataCalls += 1
+      active += 1
+      peak = Math.max(peak, active)
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      active -= 1
+      return {
+        provider,
+        id: model,
+        reasoning: { efforts: [{ id: 'effort-' + model, name: 'Effort ' + model }] },
+      }
+    },
+  }
+  fakePresets = undefined
+  try {
+    let answer = await request('GET', '/projects-api/models')
+    assert.equal(answer.status, 200)
+    assert.equal(catalogCalls, 1)
+    assert.equal(metadataCalls, models.length)
+    assert.equal(peak, 4, 'at most four metadata lookups run at once')
+    assert.deepEqual(
+      answer.body.models.map((entry) => entry.id),
+      models.map((model) => 'bounded-provider/' + model.id),
+    )
+    assert.deepEqual(answer.body.models[5].efforts, [
+      { id: 'effort-bounded-model-5', name: 'Effort bounded-model-5' },
+    ])
+
+    answer = await request('GET', '/projects-api/models')
+    assert.equal(answer.status, 200)
+    assert.equal(catalogCalls, 1, 'the provider list is reused')
+    assert.equal(metadataCalls, models.length, 'every successful route metadata result is reused')
+    assert.equal(peak, 4)
+  } finally {
+    fakeLlm = undefined
+    fakePresets = undefined
+  }
+})
+
+test('failed metadata and preset lookups are cached briefly and then recover', async () => {
+  const realNow = Date.now
+  const base = realNow()
+  let offset = 0
+  Date.now = () => base + offset
+  const calls = { catalog: 0, metadata: 0, presets: 0 }
+  let failMetadata = true
+  fakeLlm = {
+    listProviders: () => [{ id: 'retry-metadata-provider' }],
+    async listModels() {
+      calls.catalog += 1
+      return [{ id: 'retry-model' }]
+    },
+    async resolveModelInfo() {
+      calls.metadata += 1
+      if (failMetadata) throw new Error('metadata temporarily unavailable')
+      return { reasoning: { efforts: [{ id: 'high', name: 'High' }] } }
+    },
+  }
+  fakePresets = {
+    async list() {
+      calls.presets += 1
+      if (calls.presets === 1) throw new Error('preset registry temporarily unavailable')
+      return [{ id: 'reviewer', name: 'Reviewer' }]
+    },
+  }
+  try {
+    let answer = await request('GET', '/projects-api/models')
+    assert.equal(answer.status, 200)
+    assert.deepEqual(answer.body.models.map((entry) => entry.id), ['retry-metadata-provider/retry-model'])
+    assert.deepEqual(answer.body.models[0].efforts, [])
+    assert.equal(answer.body.enumerable, true)
+    assert.deepEqual(answer.body.presets, [])
+    assert.equal(answer.body.presetsEnumerable, false)
+    assert.deepEqual(calls, { catalog: 1, metadata: 1, presets: 1 })
+
+    answer = await request('GET', '/projects-api/models')
+    assert.equal(answer.status, 200)
+    assert.deepEqual(calls, { catalog: 1, metadata: 1, presets: 1 }, 'both failures are cached for the short TTL')
+
+    offset = 5_001
+    failMetadata = false
+    answer = await request('GET', '/projects-api/models')
+    assert.equal(answer.status, 200)
+    assert.deepEqual(answer.body.models[0].efforts, [{ id: 'high', name: 'High' }])
+    assert.deepEqual(answer.body.presets.map((entry) => entry.id), ['reviewer'])
+    assert.equal(answer.body.presetsEnumerable, true)
+    assert.deepEqual(calls, { catalog: 1, metadata: 2, presets: 2 }, 'the provider list stays cached while failures retry')
+
+    answer = await request('GET', '/projects-api/models')
+    assert.equal(answer.status, 200)
+    assert.deepEqual(calls, { catalog: 1, metadata: 2, presets: 2 }, 'recovered answers are cached as successes')
+  } finally {
+    Date.now = realNow
+    fakeLlm = undefined
+    fakePresets = undefined
+  }
+})
+
+test('the catalog cache is isolated by service instance and DSH_HOME', async () => {
+  const calls = { first: 0, second: 0 }
+  const service = (model, key) => ({
+    listProviders: () => [{ id: 'shared-provider' }],
+    async listModels() {
+      calls[key] += 1
+      return [{ id: model }]
+    },
+  })
+  const first = service('first-model', 'first')
+  const second = service('second-model', 'second')
+  const originalHome = process.env.DSH_HOME
+  fakePresets = undefined
+  try {
+    fakeLlm = first
+    let answer = await request('GET', '/projects-api/models')
+    assert.deepEqual(answer.body.models.map((entry) => entry.id), ['shared-provider/first-model'])
+    assert.equal(calls.first, 1)
+
+    answer = await request('GET', '/projects-api/models')
+    assert.equal(calls.first, 1, 'the same service and home reuse the cached catalog')
+
+    fakeLlm = second
+    answer = await request('GET', '/projects-api/models')
+    assert.deepEqual(answer.body.models.map((entry) => entry.id), ['shared-provider/second-model'])
+    assert.equal(calls.second, 1, 'another service object with the same provider ids has its own cache')
+
+    fakeLlm = first
+    process.env.DSH_HOME = join(home, 'catalog-isolation-home')
+    answer = await request('GET', '/projects-api/models')
+    assert.deepEqual(answer.body.models.map((entry) => entry.id), ['shared-provider/first-model'])
+    assert.equal(calls.first, 2, 'changing DSH_HOME invalidates the cached catalog')
+
+    process.env.DSH_HOME = originalHome
+    answer = await request('GET', '/projects-api/models')
+    assert.equal(calls.first, 3, 'returning to the earlier home rebuilds instead of inheriting the other home snapshot')
+  } finally {
+    process.env.DSH_HOME = originalHome
+    fakeLlm = undefined
+    fakePresets = undefined
+  }
+})
+
+test('project listings cache unchanged snapshots and see both external and plugin writes', async () => {
+  const projectId = await newProject('Listing cache source')
+  const file = join(home, 'projects', projectId, 'project.json')
+  const initial = JSON.parse(await readFile(file, 'utf8'))
+  let reads = 0
+  let trackReads = true
+  await withFsCallHook('readFile', async (args, original) => {
+    if (args[0] === file && trackReads) reads += 1
+    return original.apply(fsPromises, args)
+  }, async () => {
+    let answer = await request('GET', '/projects-api/projects')
+    assert.equal(answer.status, 200)
+    assert.equal(answer.body.projects.find((project) => project.id === projectId).name, 'Listing cache source')
+    assert.equal(reads, 1, 'the first listing parses this project once')
+
+    answer = await request('GET', '/projects-api/projects')
+    assert.equal(answer.status, 200)
+    assert.equal(reads, 1, 'an unchanged snapshot is served from the metadata-checked cache')
+    const listed = await call('projects_list')
+    assert.match(listed, /Listing cache source/)
+    assert.equal(reads, 1, 'the model-facing listing shares the same cache')
+
+    const external = { ...initial, name: 'Listing cache externally edited', goal: 'Changed outside the plugin with a different size.' }
+    await writeFile(file, JSON.stringify(external, null, 2) + '\n')
+    answer = await request('GET', '/projects-api/projects')
+    assert.equal(answer.status, 200)
+    assert.equal(answer.body.projects.find((project) => project.id === projectId).name, 'Listing cache externally edited')
+    assert.equal(reads, 2, 'changed file metadata causes a fresh read')
+    await request('GET', '/projects-api/projects')
+    assert.equal(reads, 2)
+
+    trackReads = false
+    let patched
+    try {
+      patched = await request('PATCH', '/projects-api/projects/' + projectId, { name: 'Listing cache written by plugin' })
+    } finally {
+      trackReads = true
+    }
+    assert.equal(patched.status, 200)
+    const beforeNextListing = reads
+    answer = await request('GET', '/projects-api/projects')
+    assert.equal(answer.status, 200)
+    assert.equal(answer.body.projects.find((project) => project.id === projectId).name, 'Listing cache written by plugin')
+    assert.equal(reads, beforeNextListing + 1, 'a plugin write invalidates its snapshot explicitly')
+    await request('GET', '/projects-api/projects')
+    assert.equal(reads, beforeNextListing + 1)
+  })
+})
+
+test('project listings read at most eight boards at once', async () => {
+  const ids = []
+  for (let index = 0; index < 18; index += 1) ids.push(await newProject('Listing fanout ' + index))
+  const targets = new Set(ids.map((id) => join(home, 'projects', id, 'project.json')))
+  let active = 0
+  let peak = 0
+  let total = 0
+  let timedOut = false
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const failsafe = setTimeout(() => {
+    timedOut = true
+    release()
+  }, 1_000)
+  try {
+    await withFsCallHook('readFile', async (args, original) => {
+      if (!targets.has(args[0])) return original.apply(fsPromises, args)
+      total += 1
+      active += 1
+      peak = Math.max(peak, active)
+      if (active === 8) {
+        clearTimeout(failsafe)
+        release()
+      }
+      await gate
+      active -= 1
+      return original.apply(fsPromises, args)
+    }, async () => {
+      const answer = await request('GET', '/projects-api/projects')
+      assert.equal(answer.status, 200)
+    })
+  } finally {
+    clearTimeout(failsafe)
+    release()
+  }
+  assert.equal(timedOut, false, 'a serial or narrower implementation times out instead of reaching eight readers')
+  assert.equal(peak, 8, 'the listing fan-out is bounded at eight')
+  assert.equal(total, ids.length, 'every new project is read exactly once on the cold listing')
+})
+
+test('settling an indexed worker skips scanning all project directories', async () => {
+  const { projectId, taskId } = await boardWithTask('Indexed settlement', 'Finish quickly.')
+  const childId = 'child-session-indexed-settlement'
+  fakeSubagents.nextChildId = childId
+  const dispatched = await call('projects_dispatch', { project_id: projectId, task_id: taskId })
+  assert.match(dispatched, /^Dispatched task/)
+  assert.equal((await boardTask(projectId, taskId)).status, 'running')
+
+  const root = join(home, 'projects')
+  let listings = 0
+  await withFsCallHook('readdir', async (args, original) => {
+    if (args[0] === root) listings += 1
+    return original.apply(fsPromises, args)
+  }, async () => {
+    const settle = listeners.get('subagent/end')
+    assert.equal(typeof settle, 'function')
+    settle({
+      id: childId,
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: 'Indexed result.' }],
+    })
+    const task = await waitForCondition(async () => {
+      const current = await boardTask(projectId, taskId)
+      return current.status === 'review' && current.output === 'Indexed result.' ? current : null
+    }, 'the indexed worker settlement was not recorded')
+    assert.ok(task.finishedAt)
+  })
+  assert.equal(listings, 0, 'the indexed owner is settled without listing every board')
+})
+
+test('settlement falls back to disk for a worker session recorded outside the plugin', async () => {
+  const projectId = await newProject('External worker ownership')
+  const taskId = await addBoardTask(projectId, 'Externally assigned worker')
+  const file = join(home, 'projects', projectId, 'project.json')
+  const childId = 'child-session-external-owner'
+  const raw = JSON.parse(await readFile(file, 'utf8'))
+  const task = raw.tasks.find((candidate) => candidate.id === taskId)
+  task.status = 'running'
+  task.childSessionId = childId
+  await writeFile(file, JSON.stringify(raw, null, 2) + '\n')
+
+  const root = join(home, 'projects')
+  let listings = 0
+  await withFsCallHook('readdir', async (args, original) => {
+    if (args[0] === root) listings += 1
+    return original.apply(fsPromises, args)
+  }, async () => {
+    listeners.get('subagent/end')({
+      id: childId,
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: 'Recovered from disk.' }],
+    })
+    const settled = await waitForCondition(async () => {
+      const current = await boardTask(projectId, taskId)
+      return current.status === 'review' && current.output === 'Recovered from disk.' ? current : null
+    }, 'an unindexed session on disk was not settled')
+    assert.ok(settled.finishedAt)
+  })
+  assert.ok(listings >= 1, 'an index miss refreshes ownership from a directory listing')
+})
+
+test('duplicate indexed session owners use the most recently updated project', async () => {
+  const first = await boardWithTask('Duplicate owner first')
+  const second = await boardWithTask('Duplicate owner second')
+  const childId = 'child-session-duplicate-owner'
+  fakeSubagents.nextChildId = childId
+  assert.match(await call('projects_dispatch', { project_id: first.projectId, task_id: first.taskId }), /^Dispatched task/)
+  fakeSubagents.nextChildId = childId
+  assert.match(await call('projects_dispatch', { project_id: second.projectId, task_id: second.taskId }), /^Dispatched task/)
+
+  const firstFile = join(home, 'projects', first.projectId, 'project.json')
+  const secondFile = join(home, 'projects', second.projectId, 'project.json')
+  const firstRaw = JSON.parse(await readFile(firstFile, 'utf8'))
+  const secondRaw = JSON.parse(await readFile(secondFile, 'utf8'))
+  firstRaw.updatedAt = secondRaw.updatedAt + 10_000
+  await writeFile(firstFile, JSON.stringify(firstRaw, null, 2) + '\n')
+
+  const root = join(home, 'projects')
+  let listings = 0
+  await withFsCallHook('readdir', async (args, original) => {
+    if (args[0] === root) listings += 1
+    return original.apply(fsPromises, args)
+  }, async () => {
+    listeners.get('subagent/end')({
+      id: childId,
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: 'First owner wins.' }],
+    })
+    const chosen = await waitForCondition(async () => {
+      const current = await boardTask(first.projectId, first.taskId)
+      return current.status === 'review' && current.output === 'First owner wins.' ? current : null
+    }, 'the most recently updated owner did not receive the settlement')
+    assert.ok(chosen.finishedAt)
+  })
+  const other = await boardTask(second.projectId, second.taskId)
+  assert.equal(other.status, 'running', 'the older duplicate owner is left alone')
+  assert.equal(other.output, '', 'the older duplicate owner keeps its untouched, empty output')
+  assert.ok(listings >= 1, 'ambiguous ownership takes the ordered listing fallback')
+})
+
+test('the worker ownership index is scoped to the active DSH_HOME', async () => {
+  const { projectId, taskId } = await boardWithTask('Home-scoped settlement', 'Finish in the active home.')
+  const childId = 'child-session-home-scoped-owner'
+  fakeSubagents.nextChildId = childId
+  assert.match(await call('projects_dispatch', { project_id: projectId, task_id: taskId }), /^Dispatched task/)
+  const source = JSON.parse(await readFile(join(home, 'projects', projectId, 'project.json'), 'utf8'))
+  const otherHome = join(home, 'worker-index-other-home')
+  const otherRoot = join(otherHome, 'projects')
+  const otherFile = join(otherRoot, projectId, 'project.json')
+  await mkdir(join(otherRoot, projectId), { recursive: true })
+  await writeFile(otherFile, JSON.stringify(source, null, 2) + '\n')
+
+  const originalHome = process.env.DSH_HOME
+  let listings = 0
+  try {
+    process.env.DSH_HOME = otherHome
+    await withFsCallHook('readdir', async (args, original) => {
+      if (args[0] === otherRoot) listings += 1
+      return original.apply(fsPromises, args)
+    }, async () => {
+      listeners.get('subagent/end')({
+        id: childId,
+        stopReason: 'completed',
+        lastAssistantMessage: [{ type: 'text', text: 'Settled in the other home.' }],
+      })
+      await waitForCondition(async () => {
+        const raw = JSON.parse(await readFile(otherFile, 'utf8'))
+        const task = raw.tasks.find((candidate) => candidate.id === taskId)
+        return task && task.status === 'review' && task.output === 'Settled in the other home.'
+      }, 'the other home did not settle its own copy of the task')
+    })
+  } finally {
+    process.env.DSH_HOME = originalHome
+  }
+  assert.ok(listings >= 1, 'an index built in one home is not a direct hit in another home')
+  const originalTask = await boardTask(projectId, taskId)
+  assert.equal(originalTask.status, 'running', 'settling another home leaves the original board alone')
+  assert.equal(originalTask.output, '')
+  assert.equal(originalTask.finishedAt, undefined)
+})
+
+// ---------------------------------------------------------------------------
+// Permanent project deletion.
+
+test('deleting a project erases only its own data and forgets every worker index', async () => {
+  const repo = await makeGitRepo('delete-project')
+  const projectId = await worktreeProject('Delete me', repo)
+  const coordinatorId = 'delete-coordinator-session'
+  const patched = await request('PATCH', `/projects-api/projects/${projectId}`, { coordinatorSessionId: coordinatorId })
+  assert.equal(patched.status, 200)
+  const taskId = await addBoardTask(projectId, 'Work before the project is deleted')
+  await runFirstStage(projectId, taskId, 'delete-worker-session', 'Finished before deletion.')
+  const before = await storedProject(projectId)
+  const workerTask = before.tasks.find((task) => task.id === taskId)
+  assert.equal(workerTask.status, 'review')
+  assert.ok(workerTask.worktreePath, 'the finished worker kept its checkout')
+  assert.ok(workerTask.branch, 'the finished worker kept its branch')
+  assert.equal(await exists(workerTask.worktreePath), true)
+  const written = await call('projects_memory', {
+    project_id: projectId, action: 'write', name: 'delete-fact', description: 'Goes away with the project', text: 'Only this project owns it.',
+  })
+  assert.match(written, /delete-fact/)
+  const section = fakeSystemPrompt.sections.get('projects:coordinator')
+  assert.match(section.text({ agent: { session: { id: coordinatorId } } }), /Delete me/)
+  const registry = createRegistry()
+  fakeWorkspaceRegistry = registry
+  const path = `/projects-api/projects/${projectId}`
+  const fileBefore = await readFile(join(projectDirOf(projectId), 'project.json'), 'utf8')
+
+  const csrf = await request('DELETE', path, { confirmName: 'Delete me' }, { headers: { 'content-type': 'application/json' } })
+  assert.equal(csrf.status, 400)
+  assert.match(csrf.body.error, /^csrf_header_required:/)
+  const missing = await request('DELETE', path, {})
+  assert.equal(missing.status, 400)
+  assert.match(missing.body.error, /^confirm_name_required:/)
+  const wrong = await request('DELETE', path, { confirmName: 'delete me' })
+  assert.equal(wrong.status, 400)
+  assert.match(wrong.body.error, /^confirmation_mismatch:/)
+  assert.equal(registry.calls.length, 0, 'refused confirmations never archive anything')
+  assert.equal(await readFile(join(projectDirOf(projectId), 'project.json'), 'utf8'), fileBefore)
+
+  const deleted = await request('DELETE', path, { confirmName: '  Delete me  ' })
+  assert.equal(deleted.status, 200)
+  assert.equal(deleted.body.deleted, true)
+  assert.equal(deleted.body.id, projectId)
+  assert.equal(deleted.body.name, 'Delete me')
+  assert.deepEqual(deleted.body.cleanup, { complete: true, warning: '' })
+  assert.deepEqual(deleted.body.workerSessions, { archived: ['delete-worker-session'], alreadyGone: [], skipped: [], failed: [] })
+  assert.equal(deleted.body.worktrees.removed.length, 1)
+  assert.equal(deleted.body.worktrees.removed[0].taskId, taskId)
+  assert.equal(deleted.body.worktrees.removed[0].removed, true)
+  assert.equal(deleted.body.worktrees.removed[0].branchDeleted, true)
+  assert.deepEqual(deleted.body.worktrees.failed, [])
+  assert.deepEqual(registry.calls.map((entry) => entry.sessionId), ['delete-worker-session'], 'the coordinator is never archived')
+  assert.equal(registry.archived.has(coordinatorId), false)
+
+  assert.equal(await exists(projectDirOf(projectId)), false, 'project.json, tasks and memory are all gone')
+  assert.equal(await exists(workerTask.worktreePath), false, 'its managed checkout is gone')
+  assert.equal(await gitFails(repo, 'rev-parse', '--verify', `refs/heads/${workerTask.branch}`), true, 'its branch is gone')
+  assert.equal(await readFile(join(repo, 'README.md'), 'utf8'), '# repo\n', 'the workspace itself is untouched')
+  assert.equal(await exists(join(repo, '.worktrees')), true, 'the parent repo keeps its own pool directory')
+  const list = await request('GET', '/projects-api/projects')
+  assert.equal(list.body.projects.some((project) => project.id === projectId), false)
+  assert.equal((await request('GET', path)).status, 404)
+  assert.equal((await request('POST', '/projects-api/sessions/restore', { sessionId: 'delete-worker-session' })).status, 404)
+  assert.equal((await request('POST', '/projects-api/sessions/restore', { sessionId: coordinatorId })).status, 404)
+  assert.equal(section.text({ agent: { session: { id: coordinatorId } } }), '', 'the coordinator index forgot the project')
+
+  let listings = 0
+  await withFsCallHook('readdir', async (args, original) => {
+    if (args[0] === join(home, 'projects')) listings += 1
+    return original.apply(fsPromises, args)
+  }, async () => {
+    listeners.get('subagent/end')({
+      id: 'delete-worker-session', parentSessionId: 'lead-session', provider: 'spawn', stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: 'Late duplicate event.' }],
+    })
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  })
+  assert.equal(listings, 1, 'the child-session index was cleared, so the event falls back to one fresh listing')
+  assert.equal(await exists(projectDirOf(projectId)), false, 'a late worker event does not resurrect the project')
+})
+
+test('deleting a project refuses live workers, including one whose task was already marked review', async () => {
+  const registry = createRegistry()
+  fakeWorkspaceRegistry = registry
+  const projectId = await newProject('Active deletion', { autonomy: 'auto' })
+  const taskId = await addBoardTask(projectId, 'Still working')
+  fakeSubagents.nextChildId = 'delete-live-worker'
+  assert.match(await call('projects_dispatch', { project_id: projectId, task_id: taskId }), /^Dispatched task/)
+  const file = join(projectDirOf(projectId), 'project.json')
+  const before = await readFile(file, 'utf8')
+  const path = `/projects-api/projects/${projectId}`
+
+  const refused = await request('DELETE', path, { confirmName: 'Active deletion' })
+  assert.equal(refused.status, 409)
+  assert.match(refused.body.error, /^project_has_active_workers:/)
+  assert.deepEqual(refused.body.details, {
+    stage: 'active_workers', projectId, name: 'Active deletion',
+    activeTasks: [{ id: taskId, title: 'Still working', status: 'running' }],
+  })
+  assert.equal(registry.calls.length, 0)
+  assert.equal(await readFile(file, 'utf8'), before, 'a refused deletion writes nothing')
+  assert.equal((await request('GET', path)).status, 200)
+
+  const reviewed = await call('projects_update_task', { project_id: projectId, task_id: taskId, status: 'review' })
+  assert.match(reviewed, /review/)
+  const stillHeld = await request('DELETE', path, { confirmName: 'Active deletion' })
+  assert.equal(stillHeld.status, 409)
+  assert.equal(stillHeld.body.details.activeTasks[0].status, 'review', 'a controller still held by the worker blocks deletion')
+
+  listeners.get('subagent/end')({
+    id: 'delete-live-worker', parentSessionId: 'lead-session', provider: 'spawn', stopReason: 'completed',
+    lastAssistantMessage: [{ type: 'text', text: 'Now actually done.' }],
+  })
+  await waitForCondition(async () => (await storedProject(projectId)).tasks.find((task) => task.id === taskId).finishedAt > 0, 'the live worker did not settle')
+  const retried = await request('DELETE', path, { confirmName: 'Active deletion' })
+  assert.equal(retried.status, 200)
+  assert.deepEqual(retried.body.workerSessions.archived, ['delete-live-worker'])
+  assert.equal(await exists(projectDirOf(projectId)), false)
+})
+
+test('deleting a project keeps its files when worker archives fail, reports partial progress, and can retry', async () => {
+  const projectId = await newProject('Archive failures', { autonomy: 'auto' })
+  const first = await addBoardTask(projectId, 'First worker')
+  const second = await addBoardTask(projectId, 'Second worker')
+  await runFirstStage(projectId, first, 'delete-archive-a', 'First is done.')
+  await runFirstStage(projectId, second, 'delete-archive-b', 'Second is done.')
+  await call('projects_memory', { project_id: projectId, action: 'write', name: 'keep-me', description: 'Kept until deletion succeeds', text: 'Still here.' })
+  const path = `/projects-api/projects/${projectId}`
+  const projectFile = join(projectDirOf(projectId), 'project.json')
+  const before = await readFile(projectFile, 'utf8')
+  const deleted = () => request('DELETE', path, { confirmName: 'Archive failures' })
+
+  fakeWorkspaceRegistry = undefined
+  const unavailable = await deleted()
+  assert.equal(unavailable.status, 503)
+  assert.match(unavailable.body.error, /workspaceRegistry service is unavailable/)
+  assert.equal(unavailable.body.details.stage, 'archive_sessions')
+  assert.deepEqual(unavailable.body.details.workerSessions.archived, [])
+  assert.equal(await readFile(projectFile, 'utf8'), before)
+
+  const registry = createRegistry()
+  let reject = 'b'
+  registry.archiveSession = async (sessionId, options) => {
+    registry.calls.push({ sessionId, options })
+    if (reject === 'b' && sessionId === 'delete-archive-b') throw new Error('archive backend unavailable')
+    if (reject === 'active' && sessionId === 'delete-archive-b') {
+      const error = new Error('session is still active')
+      error.name = 'WorkspaceActiveSessionError'
+      throw error
+    }
+    registry.archived.add(sessionId)
+  }
+  fakeWorkspaceRegistry = registry
+
+  const partial = await deleted()
+  assert.equal(partial.status, 500)
+  assert.match(partial.body.error, /delete-archive-b: archive backend unavailable/)
+  assert.match(partial.body.error, /No project files were removed/)
+  assert.equal(partial.body.details.stage, 'archive_sessions')
+  assert.deepEqual(partial.body.details.workerSessions.archived, ['delete-archive-a'])
+  assert.deepEqual(partial.body.details.workerSessions.failed, [{ sessionId: 'delete-archive-b', error: 'archive backend unavailable', active: false }])
+  assert.deepEqual([...registry.archived], ['delete-archive-a'], 'one failure does not stop later worker archives')
+  assert.equal(await readFile(projectFile, 'utf8'), before, 'the board, tasks and memory stay intact')
+  assert.equal(await exists(join(memoryDirOf(projectId), 'keep-me.md')), true)
+
+  reject = 'active'
+  const active = await deleted()
+  assert.equal(active.status, 409)
+  assert.match(active.body.error, /delete-archive-b \(active\): session is still active/)
+  assert.equal(active.body.details.workerSessions.failed[0].active, true)
+  assert.equal(await readFile(projectFile, 'utf8'), before)
+
+  reject = ''
+  const retried = await deleted()
+  assert.equal(retried.status, 200)
+  assert.deepEqual(retried.body.workerSessions.archived, ['delete-archive-a', 'delete-archive-b'])
+  assert.deepEqual(retried.body.workerSessions.failed, [])
+  assert.deepEqual([...registry.archived].sort(), ['delete-archive-a', 'delete-archive-b'])
+  assert.equal(await exists(projectDirOf(projectId)), false)
+})
+
+test('projects_delete reports skipped and shared sessions, archives each worker once, and leaves foreign boards alone', async () => {
+  const projectId = await newProject('Shared worker cleanup', { autonomy: 'auto' })
+  const coordinatorId = 'delete-shared-coordinator'
+  assert.equal((await request('PATCH', `/projects-api/projects/${projectId}`, { coordinatorSessionId: coordinatorId })).status, 200)
+  for (const title of ['Duplicate one', 'Duplicate two', 'Coordinator link', 'Foreign link', 'Caller link', 'Absent link']) {
+    await addBoardTask(projectId, title)
+  }
+  const otherId = await newProject('Other owner', { autonomy: 'auto' })
+  assert.equal((await request('PATCH', `/projects-api/projects/${otherId}`, { coordinatorSessionId: 'delete-foreign-coordinator' })).status, 200)
+  const otherTask = await addBoardTask(otherId, 'Still owned by the other board')
+  fakeSubagents.nextChildId = 'delete-foreign-worker'
+  assert.match(await call('projects_dispatch', { project_id: otherId, task_id: otherTask }), /^Dispatched task/)
+  const targetFile = join(projectDirOf(projectId), 'project.json')
+  const raw = JSON.parse(await readFile(targetFile, 'utf8'))
+  const childIds = [
+    'delete-shared-duplicate', 'delete-shared-duplicate', coordinatorId,
+    'delete-foreign-worker', 'delete-shared-caller', 'delete-shared-absent',
+  ]
+  raw.tasks.forEach((task, index) => {
+    task.childSessionId = childIds[index]
+    task.status = 'review'
+    task.finishedAt = Date.now()
+  })
+  await writeFile(targetFile, JSON.stringify(raw, null, 2) + '\n')
+
+  const definition = tool('projects_delete')
+  assert.deepEqual(definition.parameters.required, ['project_id', 'confirm_name'])
+  assert.equal(definition.parameters.additionalProperties, false)
+  assert.deepEqual(Object.keys(definition.parameters.properties).sort(), ['confirm_name', 'project_id'])
+  const registry = createRegistry()
+  const originalArchive = registry.archiveSession.bind(registry)
+  registry.archiveSession = async (sessionId, options) => {
+    if (sessionId === 'delete-shared-absent') {
+      const error = new Error('session is already gone')
+      error.name = 'WorkspaceUnknownSessionError'
+      throw error
+    }
+    return originalArchive(sessionId, options)
+  }
+  fakeWorkspaceRegistry = registry
+
+  const text = await call('projects_delete', { project_id: projectId, confirm_name: 'Shared worker cleanup' }, { agent: { id: 'delete-shared-caller' } })
+  assert.match(text, /^Deleted project p-[0-9a-f]{8} "Shared worker cleanup" and its DSH-owned data/)
+  assert.match(text, /Worker sessions: archived 1, already gone 1, skipped 3, failed 0\./)
+  assert.match(text, /Archived worker sessions: delete-shared-duplicate\./)
+  assert.match(text, /Already absent worker sessions: delete-shared-absent\./)
+  assert.match(text, /Left untouched worker sessions: delete-shared-coordinator \(coordinator\), delete-foreign-worker \(owned_by_another_project\), delete-shared-caller \(current_session\)\./)
+  assert.match(text, /Worktrees\/branches: removed 0, failed 0\./)
+  assert.match(text, /Cleanup complete: the project files under the projects directory were erased\./)
+  assert.deepEqual(registry.calls.map((entry) => entry.sessionId), ['delete-shared-duplicate'], 'a duplicate worker id is archived once; absent ids never reach the recorder')
+  assert.deepEqual([...registry.archived], ['delete-shared-duplicate'], 'the coordinator, caller and foreign worker sessions stay untouched')
+  assert.equal(await exists(projectDirOf(projectId)), false)
+  assert.equal((await request('GET', `/projects-api/projects/${projectId}`)).status, 404)
+  const section = fakeSystemPrompt.sections.get('projects:coordinator')
+  assert.equal(section.text({ agent: { session: { id: coordinatorId } } }), '', 'the deleted project no longer owns its coordinator session')
+  assert.match(section.text({ agent: { session: { id: 'delete-foreign-coordinator' } } }), /Other owner/, 'the surviving project keeps its coordinator index entry')
+  const foreign = await request('GET', `/projects-api/projects/${otherId}`)
+  assert.equal(foreign.status, 200)
+  assert.equal(foreign.body.project.tasks.find((task) => task.id === otherTask).childSessionId, 'delete-foreign-worker')
+})
+
+test('deleting a project reports partial worktree cleanup, keeps the board, and finishes on retry', async () => {
+  const repo = await makeGitRepo('delete-worktrees')
+  const projectId = await worktreeProject('Worktree cleanup', repo)
+  const firstTask = await addBoardTask(projectId, 'Managed checkout')
+  await runFirstStage(projectId, firstTask, 'delete-worktree-worker', 'Finished in the checkout.')
+  const secondTask = await addBoardTask(projectId, 'Conflicting path')
+  const badDir = await mkdtemp(join(tmpdir(), 'dsh-projects-delete-bad-'))
+  tempDirs.push(badDir)
+  await writeFile(join(badDir, 'keep.txt'), 'not a git worktree\n')
+  const file = join(projectDirOf(projectId), 'project.json')
+  const raw = JSON.parse(await readFile(file, 'utf8'))
+  const first = raw.tasks.find((task) => task.id === firstTask)
+  const second = raw.tasks.find((task) => task.id === secondTask)
+  second.worktreePath = badDir
+  await writeFile(file, JSON.stringify(raw, null, 2) + '\n')
+  const branch = first.branch
+  assert.ok(branch)
+  assert.equal(await exists(first.worktreePath), true)
+  const registry = createRegistry()
+  fakeWorkspaceRegistry = registry
+  const path = `/projects-api/projects/${projectId}`
+
+  const partial = await request('DELETE', path, { confirmName: 'Worktree cleanup' })
+  assert.equal(partial.status, 500)
+  assert.match(partial.body.error, /^Project p-[0-9a-f]{8} was not deleted: could not remove worktree\/branch for task\(s\)/)
+  assert.match(partial.body.error, /1 worker session\(s\) were already archived/)
+  assert.match(partial.body.error, /The project data is intact and the cleanup can be retried/)
+  assert.equal(partial.body.details.stage, 'worktrees')
+  assert.deepEqual(partial.body.details.workerSessions.archived, ['delete-worktree-worker'])
+  assert.equal(partial.body.details.worktrees.removed.length, 1)
+  assert.equal(partial.body.details.worktrees.removed[0].taskId, firstTask)
+  assert.equal(partial.body.details.worktrees.removed[0].removed, true)
+  assert.equal(partial.body.details.worktrees.removed[0].branchDeleted, true)
+  assert.equal(partial.body.details.worktrees.failed.length, 1)
+  assert.equal(partial.body.details.worktrees.failed[0].taskId, secondTask)
+  assert.match(partial.body.details.worktrees.failed[0].error, /Could not find the git repository for worktree/)
+  assert.equal(await exists(first.worktreePath), false, 'the checkout removed before the failure stays removed')
+  assert.equal(await gitFails(repo, 'rev-parse', '--verify', `refs/heads/${branch}`), true)
+  const stored = await storedProject(projectId)
+  const storedFirst = stored.tasks.find((task) => task.id === firstTask)
+  const storedSecond = stored.tasks.find((task) => task.id === secondTask)
+  assert.equal(storedFirst.worktreePath, undefined)
+  assert.equal(storedFirst.branch, undefined)
+  assert.equal(storedSecond.worktreePath, badDir, 'the failed task keeps its fields so a retry can find them')
+  assert.match(storedSecond.worktreeNote, /^Worktree cleanup failed while deleting the project:/)
+  assert.equal(await exists(badDir), true)
+  assert.equal(await readFile(join(repo, 'README.md'), 'utf8'), '# repo\n')
+  assert.equal((await request('GET', path)).status, 200, 'the board remains visible until every cleanup step succeeds')
+
+  await rm(badDir, { recursive: true, force: true })
+  const retried = await request('DELETE', path, { confirmName: 'Worktree cleanup' })
+  assert.equal(retried.status, 200)
+  assert.equal(retried.body.cleanup.complete, true)
+  assert.deepEqual(retried.body.worktrees.failed, [])
+  assert.equal(retried.body.worktrees.removed.length, 1)
+  assert.equal(retried.body.worktrees.removed[0].taskId, secondTask)
+  assert.equal(retried.body.worktrees.removed[0].removed, false)
+  assert.equal(await exists(projectDirOf(projectId)), false)
+})
+
+test('deleting a project leaves the board intact when its directory cannot be moved out', async () => {
+  const projectId = await newProject('Rename barrier', { autonomy: 'auto' })
+  await call('projects_memory', { project_id: projectId, action: 'write', name: 'rename-kept', description: 'Must survive a failed commit', text: 'Still here.' })
+  const path = `/projects-api/projects/${projectId}`
+  const file = join(projectDirOf(projectId), 'project.json')
+  const before = await readFile(file, 'utf8')
+  assert.equal((await request('GET', '/projects-api/projects')).body.projects.some((project) => project.id === projectId), true, 'warm the listing cache')
+  let response
+  await withRenameHook(async (from, to, original) => {
+    if (String(to).includes('.deleting-')) throw renameFailure('EIO', from, to)
+    return original(from, to)
+  }, async () => {
+    response = await request('DELETE', path, { confirmName: 'Rename barrier' })
+  })
+  assert.equal(response.status, 500)
+  assert.match(response.body.error, /^Project p-[0-9a-f]{8} was not deleted: its files could not be moved out of the projects directory/)
+  assert.match(response.body.error, /simulated EIO/)
+  assert.match(response.body.error, /The project data is intact and the cleanup can be retried/)
+  assert.equal(response.body.details.stage, 'remove_files')
+  assert.equal(response.body.details.projectId, projectId)
+  assert.equal(await readFile(file, 'utf8'), before)
+  assert.equal(await exists(join(memoryDirOf(projectId), 'rename-kept.md')), true)
+  assert.equal((await request('GET', path)).status, 200)
+  assert.equal((await request('GET', '/projects-api/projects')).body.projects.some((project) => project.id === projectId), true)
+  assert.equal((await readdir(join(home, 'projects'))).some((entry) => entry.startsWith('.deleting-')), false)
+})
+
+test('deleting a project reports leftover tombstone files without pretending the board still exists', async () => {
+  const projectId = await newProject('Leftover files', { autonomy: 'auto' })
+  await call('projects_memory', { project_id: projectId, action: 'write', name: 'leftover-topic', description: 'Inside the tombstone', text: 'Left on disk.' })
+  const path = `/projects-api/projects/${projectId}`
+  const originalWarn = console.warn
+  let response
+  console.warn = () => {}
+  try {
+    await withFsCallHook('rm', async (args, original) => {
+      if (String(args[0]).includes('.deleting-')) throw new Error('simulated EACCES while erasing')
+      return original.apply(fsPromises, args)
+    }, async () => {
+      response = await request('DELETE', path, { confirmName: 'Leftover files' })
+    })
+  } finally {
+    console.warn = originalWarn
+  }
+  assert.equal(response.status, 200)
+  assert.equal(response.body.deleted, true)
+  assert.equal(response.body.cleanup.complete, false)
+  assert.match(response.body.cleanup.warning, /removed from the board, but some of its leftover files could not be erased/)
+  assert.match(response.body.cleanup.warning, /simulated EACCES while erasing/)
+  assert.deepEqual(response.body.workerSessions, { archived: [], alreadyGone: [], skipped: [], failed: [] })
+  assert.equal(await exists(projectDirOf(projectId)), false, 'the canonical project directory is gone')
+  const leftovers = (await readdir(join(home, 'projects'))).filter((entry) => entry.startsWith(`.deleting-${projectId}-`))
+  assert.equal(leftovers.length, 1)
+  assert.equal((await request('GET', '/projects-api/projects')).body.projects.some((project) => project.id === projectId), false)
+  assert.equal((await request('GET', path)).status, 404)
+  assert.equal((await request('POST', '/projects-api/sessions/restore', { sessionId: 'any-leftover-session' })).status, 404)
+  await rm(join(home, 'projects', leftovers[0]), { recursive: true, force: true })
 })
