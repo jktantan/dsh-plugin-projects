@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "dsh-plugin-projects",
+    "title": "Projects",
     "description": "Adds a Projects board to the left sidebar. One goal, many parallel tasks: a coordinator splits the work, workers run each task in the project folder, and you review the results.",
     "detail": "docs/DETAIL.md"
   }
