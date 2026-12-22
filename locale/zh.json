@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "项目",
+    "title": "dsh-plugin-projects",
     "description": "在左侧边栏新增「项目」看板。一个目标拆成一组并行任务：协调者拆分并分派，执行者在项目目录里各自开工，你负责验收结果。",
     "detail": "docs/DETAIL.zh.md"
   }

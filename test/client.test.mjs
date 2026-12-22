@@ -238,6 +238,21 @@ test('declares the client packages whose slots it occupies', () => {
   assert.equal(manifest.dsh.client.platform, 'web')
 })
 
+test('keeps the scoped package identity while showing an unscoped plugin title', () => {
+  const manifest = JSON.parse(
+    readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
+  )
+  const en = JSON.parse(readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'))
+  const zh = JSON.parse(readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'))
+
+  // DSH resolves and installs the scoped package, but the Plugins page reads
+  // its visible title from meta.title in the exported locale files.
+  assert.equal(manifest.name, '@jktantan/dsh-plugin-projects')
+  assert.equal(en.meta.title, 'dsh-plugin-projects')
+  assert.equal(zh.meta.title, 'dsh-plugin-projects')
+  assert.equal(manifest.exports['./locale/*.json'], './locale/*.json')
+})
+
 /**
  * Sample an SVG path into points. Supports the commands the icons use
  * (M/L/H/V/Q/C/Z, absolute and relative) and flattens curves, so the caller can

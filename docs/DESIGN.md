@@ -202,6 +202,19 @@ the final fallback is the Host default)
   and `projects_delete` prints a `Cleanup warning:` line; the leftover tombstone
   is outside the board and still needs manual removal.
 
+### Plugin identity and display title
+
+The npm package and the Client module registration id stay
+`@jktantan/dsh-plugin-projects`, and the Host row's `name` in
+`cordis.patch.yml` matches it. DSH reads the Plugins list and detail-header
+title from `meta.title` in the exported locale JSON files rather than from
+the package name. Both `locale/en.json` and `locale/zh.json` therefore set
+`meta.title` to `dsh-plugin-projects`. The scoped package and component
+identifiers remain visible in the plugin detail metadata because they are
+the resolution identity. The row id `projects`, Client registration id,
+slot names, locale namespace and `$DSH_HOME/projects` data directory are
+internal identities and stay unchanged.
+
 ### Client ([client/index.js](../client/index.js))
 
 - `window.__ModuleLoader__.load({ id: '@jktantan/dsh-plugin-projects', factory })`;
@@ -412,6 +425,7 @@ added by forking. They need a server.**
 
 ### How to uninstall
 
-Disable or remove **Projects** (`@jktantan/dsh-plugin-projects`) on the Plugins page. No
-data is deleted — it stays under `$DSH_HOME/projects`; delete that directory by
-hand if you want it gone.
+Disable or remove the `dsh-plugin-projects` plugin
+(`@jktantan/dsh-plugin-projects`) on the Plugins page. No data is deleted — it
+stays under `$DSH_HOME/projects`; delete that directory by hand if you want it
+gone.

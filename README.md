@@ -5,6 +5,17 @@ instructions, a workspace, a shared memory file, and a board of tasks. One
 coordinator session plans and dispatches; every task runs as a worker subagent
 with its own context, and its final message lands on the task for review.
 
+The npm package and DSH module identifier remain scoped as
+`@jktantan/dsh-plugin-projects`. The plugin is displayed as
+`dsh-plugin-projects` in DSH's Plugins list and detail header, using
+`meta.title` in the exported [English](locale/en.json) and
+[Chinese](locale/zh.json) locale files. The scoped identifier still appears
+in the detail page's package and component metadata: it is the installed
+module identity used to resolve and load the package, not the display title.
+Install and manage the bundle under `@jktantan/dsh-plugin-projects`.
+DSH caches this metadata after loading it; if the title was changed while DSH
+was running, restart DSH (refreshing the page alone keeps the cached title).
+
 ## Install
 
 The package is a DSH bundle. `package.json` declares `dsh.bundle.patch`
