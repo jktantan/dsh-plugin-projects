@@ -604,6 +604,9 @@ function normalizeProject(raw) {
     autonomy: AUTONOMY.includes(raw.autonomy) ? raw.autonomy : 'manual',
     concurrency: intIn(raw.concurrency, 1, MAX_CONCURRENCY, 2),
     archived: raw.archived === true,
+    // Pausing stops future dispatches only. Running workers are left alone,
+    // and unlike archiving it never touches the retained worktrees.
+    paused: raw.paused === true,
     // Opt-in: every worker of this project gets its own git worktree and branch
     // when the workspace is a git repository. Off is the historical behavior.
     worktreeIsolation: raw.worktreeIsolation === true,
@@ -1687,6 +1690,92 @@ async function deleteMemoryFileUnlocked(id, name, wanted) {
   return { file, total: memoryTotal(next), count: next.length }
 }
 
+/**
+ * Move one archived topic back into the live memory. Restoring is explicit and
+ * moves exactly one whole file: it does not run auto-compaction, so an over-
+ * budget restore stays over budget until a later memory write/append triggers
+ * the normal rule (and can archive the old file again).
+ */
+async function restoreMemoryFile(id, name) {
+  const wanted = memoryNameOrThrow(name)
+  return withMemoryWriteLock(memoryWriteKey(id, wanted), () =>
+    withProjectLock(id, async () => {
+      const project = await readProject(id)
+      const files = await readMemoryFiles(id, { locked: true })
+      const archivedFiles = await listArchiveFiles(id)
+      // Match the on-disk file name first: it is unique even when several
+      // archived copies share a frontmatter name. A logical name is accepted
+      // only when it identifies one archived file unambiguously.
+      const lower = (value) => String(value ?? '').toLowerCase()
+      let matches = archivedFiles.filter((file) => lower(file.fileName) === wanted)
+      if (matches.length === 0) matches = archivedFiles.filter((file) => lower(file.name) === wanted)
+      if (matches.length > 1) {
+        throw httpError(
+          409,
+          `Several archived memory files match "${name}". Restore by fileName: ${matches.map((file) => file.fileName).join(' | ')}.`,
+        )
+      }
+      const archived = matches[0]
+      if (!archived) {
+        throw httpError(
+          404,
+          `No archived memory file matches "${name}". Archived files: ${archivedFiles.map((file) => file.fileName).join(' | ') || '(none)'}.`,
+        )
+      }
+      const clash = files.find(
+        (file) => lower(file.name) === lower(archived.name) || lower(file.fileName) === lower(archived.fileName),
+      )
+      // Live files are addressed by their logical name (writes and deletes
+      // rebuild that path), so a restored copy always takes the canonical
+      // `<name>.md` spot even when its archive fileName carried a uniqueness
+      // suffix. The live-name check above is what keeps two topics from sharing it.
+      const destination = join(memoryDir(id), `${archived.name}.md`)
+      if (clash || (await pathExists(destination))) {
+        throw httpError(
+          409,
+          `A live memory file already uses "${archived.name}" (${clash?.fileName || archived.fileName}); rename or delete it before restoring this archived copy.`,
+        )
+      }
+      await mkdir(memoryDir(id), { recursive: true })
+      let moved = false
+      try {
+        await moveFile(archived.path, destination)
+        moved = true
+        const live = await listMemoryFiles(id)
+        const restored = live.find((file) => lower(file.name) === lower(archived.name))
+        if (!restored) throw new Error('the restored file did not appear in the live memory')
+        await writeMemoryIndex(id, live)
+        const total = memoryTotal(live)
+        const budget = memoryBudgetOf(project)
+        return {
+          file: restored,
+          count: live.length,
+          total,
+          budget,
+          autoCompact: project.autoCompact !== false,
+          overBudget: total > budget,
+        }
+      } catch (error) {
+        // The archive is the safety net: put the file back if anything after
+        // the move failed, then rebuild the index from the files on disk.
+        if (moved) {
+          try {
+            await moveFile(destination, archived.path)
+          } catch {
+            // The live file is still present; report the original failure.
+          }
+        }
+        try {
+          await writeMemoryIndex(id, await listMemoryFiles(id))
+        } catch {
+          // The next mutation or read self-heals the index.
+        }
+        throw error
+      }
+    }),
+  )
+}
+
 /** A unique path inside `memory/archive/` for a file being moved out. */
 async function uniqueArchivePath(id, name) {
   const dir = memoryArchiveDir(id)
@@ -1713,7 +1802,7 @@ function archiveSummary(files, limit = 2_000) {
   if (!files || files.length === 0) return ''
   const header =
     `${files.length} archived file(s) in memory/archive/ — moved out by compaction, not injected into prompts. ` +
-    'Read one with action "read", name:"<name>".'
+    'Read one with action "read", name:"<name>". Restore one with action "restore", name:"<fileName>" when you want it live again.'
   const lines = [header]
   let used = header.length
   for (const file of files) {
@@ -1918,14 +2007,26 @@ async function afterMemoryWrite(project, written) {
 /** The page's view of the memory: file metadata, never bodies. */
 async function memoryPayload(project, files) {
   const index = await readMemoryIndexFile(project.id)
+  const archived = await listArchiveFiles(project.id)
   return {
     files: files.map((file) => ({
       name: file.name,
+      fileName: file.fileName,
       description: file.description,
       type: file.type,
       modified: file.modified,
       size: file.chars,
       stale: file.stale === true,
+    })),
+    archivedFiles: archived.map((file) => ({
+      name: file.name,
+      fileName: file.fileName,
+      description: file.description,
+      type: file.type,
+      modified: file.modified,
+      size: file.chars,
+      stale: file.stale === true,
+      archived: true,
     })),
     // The generated index is listed beside the topic files, not among them: it
     // is read-only, and its characters are not part of the memory budget. Null
@@ -1990,6 +2091,7 @@ function summarize(project) {
     autonomy: project.autonomy,
     concurrency: project.concurrency,
     archived: project.archived,
+    paused: project.paused === true,
     worktreeIsolation: project.worktreeIsolation === true,
     autoCompact: project.autoCompact !== false,
     memoryBudget: memoryBudgetOf(project),
@@ -2036,6 +2138,9 @@ async function updateProjectUnlocked(id, patch) {
   if (patch?.autonomy !== undefined && AUTONOMY.includes(patch.autonomy)) project.autonomy = patch.autonomy
   if (patch?.concurrency !== undefined) project.concurrency = intIn(patch.concurrency, 1, MAX_CONCURRENCY, project.concurrency)
   if (patch?.archived !== undefined) project.archived = patch.archived === true
+  // A dispatch gate, not an interruption: tasks already running keep their
+  // worker and finish normally, and resuming simply lets the next dispatch in.
+  if (typeof patch?.paused === 'boolean') project.paused = patch.paused
   // Per-task worktree isolation is a project setting. Only a real boolean flips
   // it: a string "false" must not silently turn isolation on.
   if (typeof patch?.worktreeIsolation === 'boolean') project.worktreeIsolation = patch.worktreeIsolation
@@ -3330,6 +3435,9 @@ async function dispatchTaskUnlocked(ctx, exec, projectId, taskId, note = '') {
   if (!exec?.agent) throw new Error('projects_dispatch needs a calling agent (exec.agent was undefined).')
   const project = await readProject(projectId)
   if (project.archived) return `Project ${project.id} is archived. Unarchive it before dispatching.`
+  if (project.paused) {
+    return `Project ${project.id} is paused. Resume dispatch before starting new tasks; workers already running are not interrupted.`
+  }
   const task = project.tasks.find((candidate) => candidate.id === taskId)
   if (!task) throw new Error(`Unknown task ${taskId} in project ${project.id}.`)
   if (workerIsLive(task)) {
@@ -3952,6 +4060,34 @@ async function routeRequest(ctx, method, path, req, searchParams) {
   }
 
   // /projects/:id/memory/:name — one file's body, for the page's preview/editor.
+  // Restoring is its own action: it moves one archived file back without
+  // running auto-compaction, and only the page/tool explicitly asks for it.
+  if (parts.length === 5 && parts[2] === 'memory' && parts[4] === 'restore') {
+    if (method !== 'POST') throw httpError(405, 'method_not_allowed')
+    let name
+    try {
+      name = decodeURIComponent(parts[3])
+    } catch {
+      throw httpError(400, 'bad_memory_name')
+    }
+    if (isMemoryIndexName(name)) throw httpError(400, MEMORY_INDEX_READ_ONLY)
+    await readJson(req)
+    const restored = await restoreMemoryFile(projectId, name)
+    return {
+      status: 200,
+      body: {
+        restored: true,
+        name: restored.file.name,
+        fileName: restored.file.fileName,
+        count: restored.count,
+        total: restored.total,
+        budget: restored.budget,
+        autoCompact: restored.autoCompact,
+        overBudget: restored.overBudget,
+      },
+    }
+  }
+
   if (parts.length === 4 && parts[2] === 'memory') {
     let name
     try {
@@ -3993,6 +4129,7 @@ async function routeRequest(ctx, method, path, req, searchParams) {
         status: 200,
         body: {
           name: found.file.name,
+          fileName: found.file.fileName,
           description: found.file.description,
           type: found.file.type,
           modified: found.file.modified,
@@ -4128,7 +4265,7 @@ function formatProject(project, memoryFiles, options = {}) {
   const lines = [
     `Project ${project.id} — ${project.name}`,
     `workspace: ${project.workspace || '(inherited)'}`,
-    `autonomy: ${project.autonomy}, concurrency: ${project.concurrency}${project.worktreeIsolation ? ', worktree isolation: on' : ''}${project.archived ? ', ARCHIVED' : ''}`,
+    `autonomy: ${project.autonomy}, concurrency: ${project.concurrency}${project.worktreeIsolation ? ', worktree isolation: on' : ''}${project.archived ? ', ARCHIVED' : ''}${project.paused ? ', PAUSED (no new dispatches)' : ''}`,
     `worker model: ${project.model || '(host default)'}${project.reasoningEffort ? `, effort: ${project.reasoningEffort}` : ''}${project.agentPreset ? `, preset: ${project.agentPreset}` : ''}`,
     `memory: budget ${memoryBudgetOf(project)}, auto-compaction ${project.autoCompact === false ? 'off' : 'on'}${formatCompaction(project)}`,
     '',
@@ -4195,7 +4332,7 @@ function registerTools(ctx) {
           // One tally, one formatter: `resolved` is just another status, so the
           // list cannot count accepted work as review/blocked again.
           const tally = counts(project.tasks)
-          return `- ${project.id}  "${project.name}"  autonomy=${project.autonomy} concurrency=${project.concurrency}${project.worktreeIsolation ? ' worktree=on' : ''}${project.model ? ` model=${project.model}` : ''}${project.reasoningEffort ? ` effort=${project.reasoningEffort}` : ''}${project.archived ? ' archived' : ''}  tasks: ${formatCounts(tally)}`
+          return `- ${project.id}  "${project.name}"  autonomy=${project.autonomy} concurrency=${project.concurrency}${project.worktreeIsolation ? ' worktree=on' : ''}${project.model ? ` model=${project.model}` : ''}${project.reasoningEffort ? ` effort=${project.reasoningEffort}` : ''}${project.archived ? ' archived' : ''}${project.paused ? ' paused' : ''}  tasks: ${formatCounts(tally)}`
         })
         .join('\n')
     },
@@ -4266,7 +4403,7 @@ function registerTools(ctx) {
   register({
     name: 'projects_update',
     description:
-      'Update one project\'s settings: its name, goal, workspace, autonomy, concurrency, its memory compaction settings (autoCompact / memoryBudget), or per-task git worktree isolation (worktreeIsolation). Task status and the human verdict are not touched here — use projects_update_task for a task.',
+      'Update one project\'s settings: its name, goal, workspace, autonomy, concurrency, its memory compaction settings (autoCompact / memoryBudget), per-task git worktree isolation (worktreeIsolation), or whether new dispatches are paused (paused). Pausing never interrupts workers already running; task status and the human verdict are not touched here — use projects_update_task for a task.',
     parameters: {
       type: 'object',
       properties: {
@@ -4294,6 +4431,11 @@ function registerTools(ctx) {
           description:
             'Give every task its own git worktree and branch under <workspace>/.worktrees/ when the workspace is a git repository. Off by default; the repository must already ignore ".worktrees/".',
         },
+        paused: {
+          type: 'boolean',
+          description:
+            'Pause or resume new dispatches for this project. Pausing does not interrupt workers already running and does not remove retained worktrees.',
+        },
       },
       required: ['project_id'],
       additionalProperties: false,
@@ -4312,9 +4454,10 @@ function registerTools(ctx) {
         ...(args?.autoCompact === undefined ? {} : { autoCompact: args.autoCompact }),
         ...(args?.memoryBudget === undefined ? {} : { memoryBudget: args.memoryBudget }),
         ...(args?.worktreeIsolation === undefined ? {} : { worktreeIsolation: args.worktreeIsolation }),
+        ...(args?.paused === undefined ? {} : { paused: args.paused }),
       }
       const { project } = await updateProject(String(args?.project_id || ''), patch)
-      return `Updated project ${project.id} "${project.name}". autonomy=${project.autonomy} concurrency=${project.concurrency} memory=${memoryBudgetOf(project)} autoCompact=${project.autoCompact !== false} worktreeIsolation=${project.worktreeIsolation === true ? 'on' : 'off'}${formatCompaction(project)}.`
+      return `Updated project ${project.id} "${project.name}". autonomy=${project.autonomy} concurrency=${project.concurrency} paused=${project.paused === true ? 'on' : 'off'} memory=${memoryBudgetOf(project)} autoCompact=${project.autoCompact !== false} worktreeIsolation=${project.worktreeIsolation === true ? 'on' : 'off'}${formatCompaction(project)}.`
     },
   })
 
@@ -4460,21 +4603,21 @@ function registerTools(ctx) {
   register({
     name: 'projects_memory',
     description:
-      'Read, search, write or delete the shared memory of a project. The memory is one markdown file per topic under memory/, with a generated index: action "index" lists every file (name, one-line description, size, modified date); action "search" with a "query" finds files by keyword without returning bodies; action "read" with a "name" returns that file\'s text, and "read" alone returns the index; action "append" adds text to a file (creating it when it does not exist); action "write" replaces one file; action "delete" removes one. Record durable findings, codebase knowledge and decisions here, one file per topic, instead of repeating them in each task brief.',
+      'Read, search, write, delete or restore the shared memory of a project. The memory is one markdown file per topic under memory/, with a generated index: action "index" lists every file (name, one-line description, size, modified date); action "search" with a "query" finds files by keyword without returning bodies; action "read" with a "name" returns that file\'s text, and "read" alone returns the index; action "append" adds text to a file (creating it when it does not exist); action "write" replaces one file; action "delete" removes one; action "restore" moves one archived file from memory/archive/ back into the live memory without running auto-compaction. Record durable findings, codebase knowledge and decisions here, one file per topic, instead of repeating them in each task brief.',
     parameters: {
       type: 'object',
       properties: {
         project_id: { type: 'string', description: 'Project id.' },
         action: {
           type: 'string',
-          enum: ['index', 'read', 'search', 'append', 'write', 'delete'],
+          enum: ['index', 'read', 'search', 'append', 'write', 'delete', 'restore'],
           description:
-            'index (file list), search (keyword match over names, descriptions and bodies), read (default; one file with `name`, or the index without it), append to a file, replace one file, or delete one file.',
+            'index (file list), search (keyword match over names, descriptions and bodies), read (default; one file with `name`, or the index without it), append to a file, replace one file, delete one file, or restore one archived file.',
         },
         name: {
           type: 'string',
           description:
-            'Memory file name, a slug such as "deployment-notes" (".md" optional). Required for append, write and delete; for read it selects one file.',
+            'Memory file name, a slug such as "deployment-notes" (".md" optional). Required for append, write, delete and restore; for read it selects one file. For restore, the archived fileName from action "index" identifies the exact copy when archived files share a name.',
         },
         description: {
           type: 'string',
@@ -4530,6 +4673,17 @@ function registerTools(ctx) {
         const name = memoryNameOrThrow(nameArg)
         const deleted = await deleteMemoryFile(project.id, name)
         return `Deleted memory file "${deleted.file.name}" (${deleted.file.chars} characters). The memory now has ${deleted.count} file(s), ${deleted.total} characters.`
+      }
+      if (action === 'restore') {
+        const name = memoryNameOrThrow(nameArg)
+        const restored = await restoreMemoryFile(project.id, name)
+        let note = `Restored archived memory file "${restored.file.name}" (fileName: ${restored.file.fileName}) to the live memory. The memory now has ${restored.count} file(s), ${restored.total} characters (budget ${restored.budget}).`
+        if (restored.overBudget) {
+          note += restored.autoCompact
+            ? ' It is over budget: the next memory write or append will trigger auto-compaction, which may archive this old file again.'
+            : ' It is over budget, but auto-compaction is off for this project, so it stays over budget until you edit or delete files.'
+        }
+        return note
       }
       const name = memoryNameOrThrow(nameArg)
       const value = typeof args?.text === 'string' ? args.text.trim() : ''

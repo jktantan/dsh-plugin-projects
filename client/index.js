@@ -61,6 +61,10 @@ window.__ModuleLoader__.load({
       deleted: 'Deleted.',
       archived: 'Archived.',
       unarchived: 'Unarchived.',
+      pausedBadge: 'Paused',
+      pauseDispatches: 'Pause dispatch',
+      pauseDispatchesHint:
+        'Paused projects refuse new task dispatches. Running workers keep running, and their worktrees are not removed. Resume to dispatch again.',
       instructions: 'Project instructions',
       instructionsHint: 'Sent to every worker, together with the shared memory and the task brief.',
       instructionsPlaceholder: 'Goal, constraints, conventions…',
@@ -73,7 +77,16 @@ window.__ModuleLoader__.load({
       memoryStale: 'superseded',
       memoryArchived: 'Archived',
       memoryArchivedHint:
-        'Compaction moved this file out of the live memory. It stays in memory/archive/ and is read-only here.',
+        'Compaction moved this file out of the live memory. Restore it before editing or deleting it.',
+      memoryArchivedSection: 'Archived files',
+      memoryArchivedListHint:
+        'These files are outside the active memory. Open one to read it or restore it.',
+      memoryRestoreFile: 'Restore file',
+      memoryRestored: 'Memory file restored.',
+      memoryRestoreOverBudgetOn:
+        'The restored memory is over its budget. Auto-compaction is on: the next memory write or append will compact it again, and this older file may be archived again.',
+      memoryRestoreOverBudgetOff:
+        'The restored memory is over its budget. Auto-compaction is off, so the file stays live over budget and no automatic compaction runs.',
       memoryLoading: 'Loading…',
       memoryLoadFailed: 'The memory file could not be read:',
       memoryBody: 'Memory file text',
@@ -206,6 +219,16 @@ window.__ModuleLoader__.load({
       sessionUnavailable: 'The session service is unavailable on this page.',
       pickerUnavailable: 'The directory picker is unavailable on this page.',
       promptRejected: 'The coordinator prompt was rejected.',
+      taskStarted: 'Started',
+      taskFinished: 'Finished',
+      taskNotStarted: 'Not started',
+      taskNotFinished: 'Not finished',
+      taskDuration: 'Duration',
+      failureReason: 'Failure reason',
+      failureReasonMissing: 'Not recorded',
+      dependencies: 'Dependencies',
+      noDependencies: 'None',
+      dependencyMissing: 'Missing task',
     }
 
     const ZH = {
@@ -237,6 +260,10 @@ window.__ModuleLoader__.load({
       deleted: '已删除。',
       archived: '已归档。',
       unarchived: '已取消归档。',
+      pausedBadge: '已暂停',
+      pauseDispatches: '暂停派发',
+      pauseDispatchesHint:
+        '暂停后会拒绝新的任务派发；正在运行的 worker 不会被中断，其 worktree 也不会被清理。恢复后可继续派发。',
       instructions: '项目指令',
       instructionsHint: '每个执行者都会收到它，连同共享记忆和任务说明。',
       instructionsPlaceholder: '目标、约束、约定……',
@@ -248,7 +275,15 @@ window.__ModuleLoader__.load({
       memoryChars: '字符',
       memoryStale: '已过时',
       memoryArchived: '已归档',
-      memoryArchivedHint: '自动压缩已把这个文件移出活动记忆：它保留在 memory/archive/ 里，在这里只能查看。',
+      memoryArchivedHint: '自动压缩已把这个文件移出活动记忆：请先把文件恢复到活动记忆，再编辑或删除。',
+      memoryArchivedSection: '归档文件',
+      memoryArchivedListHint: '这些文件不在活动记忆里。点开可以查看正文或恢复。',
+      memoryRestoreFile: '恢复文件',
+      memoryRestored: '记忆文件已恢复。',
+      memoryRestoreOverBudgetOn:
+        '恢复后共享记忆超出预算。自动压缩已开启：下次写入或追加记忆会再次触发自动压缩，这个较旧的文件可能被重新归档。',
+      memoryRestoreOverBudgetOff:
+        '恢复后共享记忆超出预算。自动压缩已关闭：文件会保持为活动状态并超出预算，不会自动压缩。',
       memoryLoading: '读取中…',
       memoryLoadFailed: '读取记忆文件失败：',
       memoryBody: '记忆正文',
@@ -374,6 +409,16 @@ window.__ModuleLoader__.load({
       sessionUnavailable: '这个页面无法使用会话服务。',
       pickerUnavailable: '这个页面无法使用目录选择器。',
       promptRejected: '协调者指令被拒绝了。',
+      taskStarted: '开始时间',
+      taskFinished: '结束时间',
+      taskNotStarted: '尚未开始',
+      taskNotFinished: '尚未结束',
+      taskDuration: '运行耗时',
+      failureReason: '失败原因',
+      failureReasonMissing: '未记录',
+      dependencies: '依赖任务',
+      noDependencies: '无',
+      dependencyMissing: '任务不存在',
     }
 
     // ---------------------------------------------------------------------
@@ -493,6 +538,11 @@ window.__ModuleLoader__.load({
    own copy control; a task the Host could not isolate shows the reason here in
    the warn ink instead of leaving the reader to guess. */
 .pj-detail-worktree{display:flex;align-items:center;gap:8px;min-width:0;font-size:12px;line-height:16px;color:var(--dsw-alias-label-tertiary)}
+.pj-detail-facts{display:flex;flex-direction:column;gap:1px;margin-top:2px;font-size:12px;line-height:17px;color:var(--dsw-alias-label-tertiary)}
+.pj-detail-fact{display:flex;flex-wrap:wrap;gap:4px 10px;min-width:0;overflow-wrap:anywhere}
+.pj-detail-fact-label{color:var(--dsw-alias-label-secondary)}
+.pj-detail-failure-text{color:var(--dsw-alias-state-error-primary);white-space:pre-wrap;overflow-wrap:anywhere}
+.pj-detail-dep{display:inline-block;margin-right:8px}
 .pj-worktree-branch{display:inline-flex;flex:0 1 auto;align-items:center;gap:4px;max-width:100%;min-width:0;height:20px;padding:0 2px 0 6px;box-sizing:border-box;border-radius:var(--dsw-radius-sm);background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary)}
 .pj-worktree-branch svg{flex:none;width:12px;height:12px}
 .pj-worktree-branch-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;line-height:16px}
@@ -633,6 +683,10 @@ window.__ModuleLoader__.load({
    one-line description, size and modified date. A row only browses: it opens the
    file's preview, and the preview owns editing and deleting. */
 .pj-memory-list{display:flex;flex-direction:column;gap:2px;margin-top:2px}
+.pj-memory-archive{margin-top:12px;padding-top:10px;border-top:.5px solid var(--dsw-alias-border-l4)}
+.pj-memory-archive .pj-section-head{margin-bottom:2px}
+.pj-memory-archive .pj-hint{margin-bottom:2px}
+.pj-memory-row.pj-archived .pj-memory-row-title{color:var(--dsw-alias-label-secondary)}
 .pj-memory-row{display:flex;align-items:flex-start;gap:8px;width:100%;padding:8px 10px;border-radius:var(--dsw-radius-sm)}
 .pj-memory-row:hover,.pj-memory-row:focus-within{background:var(--dsw-alias-interactive-bg-hover)}
 .pj-memory-open{display:flex;flex:1 1 auto;flex-direction:column;gap:2px;min-width:0;padding:0;border:0;background:transparent;color:inherit;text-align:left;font:inherit;cursor:pointer}
@@ -1000,6 +1054,48 @@ ${SHARED_CSS}${DISPATCH_RULES}
       }
     }
 
+    /** An exact local date-time for a task timestamp, or '' when it has none. */
+    function taskDateTime(stamp, locale) {
+      const value = Number(stamp)
+      if (!value) return ''
+      try {
+        return new Date(value).toLocaleString(locale, {
+          year: 'numeric',
+          month: 'short',
+          day: 'numeric',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })
+      } catch {
+        return new Date(value).toISOString()
+      }
+    }
+
+    /** A compact elapsed time for the task detail header. */
+    function formatDuration(ms) {
+      const seconds = Math.floor(Number(ms) / 1000)
+      if (!Number.isFinite(seconds) || seconds < 0) return ''
+      if (seconds < 1) return '<1s'
+      const days = Math.floor(seconds / 86400)
+      const hours = Math.floor((seconds % 86400) / 3600)
+      const minutes = Math.floor((seconds % 3600) / 60)
+      const rest = seconds % 60
+      if (days) return `${days}d ${hours}h`
+      if (hours) return `${hours}h ${minutes}m`
+      if (minutes) return `${minutes}m ${rest}s`
+      return `${rest}s`
+    }
+
+    /** A run's elapsed time: unknown until started, open while still running. */
+    function taskDurationOf(task, now = Date.now()) {
+      const started = Number(task && task.startedAt) || 0
+      if (!started) return ''
+      const finished = Number(task && task.finishedAt) || 0
+      if (!finished && task.status !== 'running') return ''
+      return formatDuration(Math.max(0, (finished || now) - started))
+    }
+
     /**
      * At most two chips: the branch, then the model route, then the task id
      * short code. A task with a worktree puts its branch first — the Host names
@@ -1202,6 +1298,21 @@ ${SHARED_CSS}${DISPATCH_RULES}
     /** The memory's topic files from the project payload, never a body. */
     function memoryFilesOf(memory) {
       return memory && Array.isArray(memory.files) ? memory.files.filter(Boolean) : []
+    }
+
+    /** Archived topic files the Host keeps outside the active memory. */
+    function memoryArchivedFilesOf(memory) {
+      return memory && Array.isArray(memory.archivedFiles)
+        ? memory.archivedFiles.filter(Boolean).map((file) => ({ ...file, archived: true }))
+        : []
+    }
+
+    /**
+     * One identity for a row and its preview. Archived files can share a
+     * display name, so their stored file name (with the archive suffix) wins.
+     */
+    function memoryFileKey(file) {
+      return String(file && (file.fileName || file.name) || '')
     }
 
     /** The generated `MEMORY.md` the Host lists beside the topic files, or null. */
@@ -3018,16 +3129,18 @@ ${SHARED_CSS}${DISPATCH_RULES}
         if (!file || !projectId) return
         const targetProject = projectId
         const request = ++memoryPreviewRequest.current
+        const key = memoryFileKey(file)
+        const archived = file.archived === true
         setMemoryDeleteArmed('')
-        setMemoryPreview({ ...file, projectId: targetProject, request, text: '', loading: true, error: '' })
+        setMemoryPreview({ ...file, archived, projectId: targetProject, request, text: '', loading: true, error: '' })
         // Reads are scoped to the project the dialog was opened for, and only
-        // the latest request for that same file may fill it. A repeated name
-        // in another project (or a reopened dialog) is a different answer.
-        void fetchMemoryFile(file.name, targetProject)
+        // the latest request for that same file may fill it. Archived files
+        // can share a display name, so their stored file name is requested.
+        void fetchMemoryFile(archived ? file.fileName || file.name : file.name, targetProject)
           .then((data) => {
             if (!data) return
             setMemoryPreview((current) =>
-              current && current.name === file.name && current.projectId === targetProject && current.request === request
+              current && memoryFileKey(current) === key && current.projectId === targetProject && current.request === request
                 ? {
                     ...current,
                     ...data,
@@ -3042,7 +3155,7 @@ ${SHARED_CSS}${DISPATCH_RULES}
           })
           .catch((failure) => {
             setMemoryPreview((current) =>
-              current && current.name === file.name && current.projectId === targetProject && current.request === request
+              current && memoryFileKey(current) === key && current.projectId === targetProject && current.request === request
                 ? { ...current, loading: false, error: `${t('memoryLoadFailed')} ${messageOf(failure)}` }
                 : current,
             )
@@ -3137,6 +3250,32 @@ ${SHARED_CSS}${DISPATCH_RULES}
           )
           await refresh(targetProject)
           return t('memoryDeleted')
+        })
+
+      // Restoring moves an archived file back into the live memory. The Host
+      // reports whether the result is over budget, so the page can say that
+      // the next write may compact this older file again.
+      const restoreMemoryFile = (file) =>
+        run(async () => {
+          if (!projectId || !file || isMemoryIndex(file)) return ''
+          const targetProject = file.projectId || projectId
+          const key = memoryFileKey(file)
+          const name = file.archived === true ? file.fileName || file.name : file.name
+          const data = await api(
+            `/projects/${targetProject}/memory/${encodeURIComponent(name)}/restore`,
+            { method: 'POST', body: JSON.stringify({}) },
+          )
+          memoryPreviewRequest.current += 1
+          setMemoryDeleteArmed('')
+          setMemoryPreview((current) =>
+            current && memoryFileKey(current) === key && current.projectId === targetProject ? null : current,
+          )
+          await refresh(targetProject)
+          let message = t('memoryRestored')
+          if (data && data.overBudget === true) {
+            message += ` ${data.autoCompact === false ? t('memoryRestoreOverBudgetOff') : t('memoryRestoreOverBudgetOn')}`
+          }
+          return message
         })
 
       // The Host's own directory chooser: the same dialog the workspace picker
@@ -3804,6 +3943,32 @@ ${SHARED_CSS}${DISPATCH_RULES}
               !catalog.enumerable && h('span', { className: 'pj-hint' }, t('effortFreeTextHint')),
             ),
           ),
+          // Pausing only refuses new dispatches. The Host leaves running workers
+          // and their worktrees alone, so this switch does not touch them either.
+          h(
+            'div',
+            { className: 'pj-switch-row' },
+            h(
+              'div',
+              { className: 'pj-switch-text' },
+              h('span', { className: 'pj-label' }, t('pauseDispatches')),
+              h('span', { className: 'pj-hint' }, t('pauseDispatchesHint')),
+            ),
+            h(
+              'button',
+              {
+                className: 'pj-switch',
+                type: 'button',
+                role: 'switch',
+                'aria-checked': project.paused === true ? 'true' : 'false',
+                'aria-label': t('pauseDispatches'),
+                disabled: busy,
+                onClick: () => void patchProject({ paused: project.paused !== true }),
+              },
+              h('span', { className: 'pj-switch-thumb', 'aria-hidden': true }),
+            ),
+          ),
+
           // Isolation is a thread setting too: it decides where each dispatched
           // thread runs, so it closes the section after the defaults. The Host
           // owns the git work (branch, checkout, cleanup); this only turns it on.
@@ -3963,11 +4128,12 @@ ${SHARED_CSS}${DISPATCH_RULES}
       // deleting are the preview's actions, so a hovered row has no buttons.
       const renderMemoryRow = (file) => {
         const isIndex = isMemoryIndex(file)
+        const archived = file.archived === true
         return h(
           'div',
           {
-            key: file.name,
-            className: `pj-memory-row${isIndex ? ' pj-index' : ''}`,
+            key: memoryFileKey(file),
+            className: `pj-memory-row${isIndex ? ' pj-index' : ''}${archived ? ' pj-archived' : ''}`,
           },
           h(
             'button',
@@ -3981,9 +4147,10 @@ ${SHARED_CSS}${DISPATCH_RULES}
             h(
               'span',
               { className: 'pj-memory-row-head' },
-              h('span', { className: 'pj-memory-row-title' }, file.name),
+              h('span', { className: 'pj-memory-row-title' }, archived && file.fileName ? file.fileName : file.name),
               isIndex && h('span', { className: 'pj-badge' }, t('memoryIndex')),
               isIndex && h('span', { className: 'pj-badge' }, t('memoryReadOnly')),
+              archived && h('span', { className: 'pj-badge' }, t('memoryArchived')),
             ),
             file.description && h('span', { className: 'pj-memory-row-desc' }, file.description),
             h('span', { className: 'pj-memory-row-meta' }, memoryMeta(file, t)),
@@ -3998,9 +4165,24 @@ ${SHARED_CSS}${DISPATCH_RULES}
       const renderMemoryList = () => {
         const indexFile = memoryIndexFileOf(detail?.memory)
         const rows = indexFile ? [memoryIndexRow(indexFile, t), ...memoryFiles] : memoryFiles
-        return rows.length === 0
-          ? h('div', { className: 'pj-hint' }, t('memoryEmpty'))
-          : h('div', { className: 'pj-memory-list' }, rows.map(renderMemoryRow))
+        const archivedFiles = memoryArchivedFilesOf(detail?.memory)
+        const live =
+          rows.length === 0
+            ? archivedFiles.length === 0
+              ? h('div', { key: 'empty', className: 'pj-hint' }, t('memoryEmpty'))
+              : null
+            : h('div', { key: 'live', className: 'pj-memory-list' }, rows.map(renderMemoryRow))
+        const archive =
+          archivedFiles.length === 0
+            ? null
+            : h('div', { key: 'archive', className: 'pj-memory-archive' }, [
+                h('div', { key: 'title', className: 'pj-section-head' },
+                  h('h2', { className: 'pj-section-title' }, t('memoryArchivedSection')),
+                ),
+                h('div', { key: 'hint', className: 'pj-hint' }, t('memoryArchivedListHint')),
+                h('div', { key: 'rows', className: 'pj-memory-list' }, archivedFiles.map(renderMemoryRow)),
+              ])
+        return [live, archive]
       }
 
       // The preview owns the file's two actions: editing opens the per-file
@@ -4038,6 +4220,20 @@ ${SHARED_CSS}${DISPATCH_RULES}
           ]
         }
         return [
+          archived &&
+            h(
+              'button',
+              {
+                key: 'restore',
+                className: 'pj-btn pj-btn-primary pj-modal-action',
+                type: 'button',
+                disabled: busy || memoryPreview.loading,
+                title: t('memoryRestoreFile'),
+                'aria-label': `${t('memoryRestoreFile')} ${memoryPreview.fileName || memoryPreview.name}`,
+                onClick: () => void restoreMemoryFile(memoryPreview),
+              },
+              t('memoryRestoreFile'),
+            ),
           h(
             'button',
             {
@@ -4305,6 +4501,56 @@ ${SHARED_CSS}${DISPATCH_RULES}
                 ),
           ),
         )
+      }
+
+      // Read-only run facts for the selected thread: timing, failure reason and
+      // the dependency ids already stored by the Host. Legacy tasks without the
+      // stamps simply say so instead of inventing a time.
+      const renderExecFacts = (task) => {
+        const locale = activeLocale()
+        const startedAt = taskDateTime(task.startedAt, locale)
+        const finishedAt = taskDateTime(task.finishedAt, locale)
+        const duration = taskDurationOf(task)
+        const dependencyIds = Array.isArray(task.dependsOn) ? task.dependsOn.filter(Boolean) : []
+        const rows = [
+          h('div', { key: 'timing', className: 'pj-detail-fact pj-detail-timing' }, [
+            h('span', { key: 'started' }, `${t('taskStarted')}: ${startedAt || t('taskNotStarted')}`),
+            h('span', { key: 'finished' }, `${t('taskFinished')}: ${finishedAt || t('taskNotFinished')}`),
+            duration && h('span', { key: 'duration' }, `${t('taskDuration')}: ${duration}`),
+          ]),
+        ]
+        if (task.status === 'failed') {
+          rows.push(
+            h('div', { key: 'failure', className: 'pj-detail-fact pj-detail-failure' }, [
+              h('span', { className: 'pj-detail-fact-label' }, `${t('failureReason')}:`),
+              h(
+                'span',
+                { className: 'pj-detail-fact-value pj-detail-failure-text' },
+                String(task.stopReason || '').trim() || t('failureReasonMissing'),
+              ),
+            ]),
+          )
+        }
+        rows.push(
+          h('div', { key: 'dependencies', className: 'pj-detail-fact pj-detail-deps' }, [
+            h('span', { className: 'pj-detail-fact-label' }, `${t('dependencies')}:`),
+            dependencyIds.length
+              ? h(
+                  'span',
+                  { className: 'pj-detail-fact-value' },
+                  dependencyIds.map((id) => {
+                    const dependency = taskList.find((entry) => entry.id === id)
+                    return h(
+                      'span',
+                      { key: id, className: 'pj-detail-dep', title: id },
+                      `${dependency ? dependency.title || dependency.id : id} · ${dependency ? t(dependency.status) : t('dependencyMissing')}`,
+                    )
+                  }),
+                )
+              : h('span', { className: 'pj-detail-fact-value' }, t('noDependencies')),
+          ]),
+        )
+        return h('div', { className: 'pj-detail-facts' }, rows)
       }
 
       // One thread card: the group glyph in the gutter, then the title line with
@@ -4590,7 +4836,7 @@ ${SHARED_CSS}${DISPATCH_RULES}
                           h(
                             'span',
                             { className: 'pj-list-meta' },
-                            `${countsLine(entry, t)}${entry.archived ? ` · ${t('archivedBadge')}` : ''}`,
+                            `${countsLine(entry, t)}${entry.archived ? ` · ${t('archivedBadge')}` : ''}${entry.paused ? ` · ${t('pausedBadge')}` : ''}`,
                           ),
                         ),
                       ),
@@ -4625,6 +4871,7 @@ ${SHARED_CSS}${DISPATCH_RULES}
               { className: 'pj-main-title' },
               h('h1', { className: 'pj-title' }, project ? project.name : t('title')),
               project?.archived && h('span', { className: 'pj-badge' }, t('archivedBadge')),
+              project?.paused && h('span', { className: 'pj-badge' }, t('pausedBadge')),
             ),
             // One glyph replaces the old tab row: the column always shows the
             // conversation, and settings (with the archive action at the end of
@@ -4823,6 +5070,7 @@ ${SHARED_CSS}${DISPATCH_RULES}
                                 execWorktreeNote,
                               ),
                           ),
+                        execTask && renderExecFacts(execTask),
                       )
                     : h('h2', { className: 'pj-exec-title' }, t('threads')),
                   // The head's right edge is glyphs, and only on the list view:

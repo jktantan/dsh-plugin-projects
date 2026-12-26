@@ -6,13 +6,14 @@ coordinator session plans and dispatches; every task runs as a worker subagent
 with its own context, and its final message lands on the task for review.
 
 The npm package and DSH module identifier remain scoped as
-`@jktantan/dsh-plugin-projects`. The plugin is displayed as
-`dsh-plugin-projects` in DSH's Plugins list and detail header, using
-`meta.title` in the exported [English](locale/en.json) and
-[Chinese](locale/zh.json) locale files. The scoped identifier still appears
-in the detail page's package and component metadata: it is the installed
-module identity used to resolve and load the package, not the display title.
-Install and manage the bundle under `@jktantan/dsh-plugin-projects`.
+`@jktantan/dsh-plugin-projects`. The plugin's display title in DSH's Plugins
+list and detail header is separate: it comes from `meta.title` in the exported
+[English](locale/en.json) and [Chinese](locale/zh.json) locale files, where
+it is **Projects** in English and **项目** in Chinese. The scoped identifier
+still appears in the detail page's package and component metadata: it is the
+installed module identity used to resolve and load the package, not the
+display title. Install and manage the bundle under
+`@jktantan/dsh-plugin-projects`.
 DSH caches this metadata after loading it; if the title was changed while DSH
 was running, restart DSH (refreshing the page alone keeps the cached title).
 
@@ -180,7 +181,8 @@ install, an upgrade or a removal: they live in `$DSH_HOME/projects/<projectId>/`
     gear glyph in this column's header opens a
     **settings dialog** with a left nav of two groups: **General** (project
     name, instructions, workspace, **Threads** — concurrency, model and
-    reasoning effort — then **archive project** and **delete project**) and
+    reasoning effort, the **Pause dispatch** and **Worktree isolation**
+    switches — then **archive project** and **delete project**) and
     **Shared memory**. Archiving takes two clicks (arm, then confirm; the mask
     does not dismiss it while armed); it only sets a flag, keeps the data and
     leaves the project in the list with an **Archived** badge, while removing
@@ -191,7 +193,11 @@ install, an upgrade or a removal: they live in `$DSH_HOME/projects/<projectId>/`
     never dropped silently: closing settings, closing the memory editor or
     switching groups asks first, and a write in progress keeps the dialog open.
     Memory previews and editors ignore a late response after the dialog is
-    closed, the file is reopened, or the project is switched.
+    closed, the file is reopened, or the project is switched. Turning
+    **Pause dispatch** on refuses new task dispatches and marks the project
+    **Paused** in its title and in the project list. It does not interrupt
+    workers that are already running or remove their worktrees; turning it
+    off lets new dispatches through again.
   - Column 3 is the Threads panel: five collapsible groups (running, ready for
     review, waiting on you = blocked + failed, idle = queued, resolved — folded
     by default). The panel head carries two glyphs: **search** (unfolds a field
@@ -207,7 +213,14 @@ install, an upgrade or a removal: they live in `$DSH_HOME/projects/<projectId>/`
     repeated there — it is already the first message of that conversation, and
     the worker's final message is the output. **Resolve** sits at the top right
     of the detail view; **delete** lives only in the card's right-click menu
-    (two-step confirm).
+    (two-step confirm). The detail header also shows **read-only run facts**:
+    the start and finish time, the elapsed duration (including the time so far
+    for a running task), the **Failure reason** from `stopReason` for a failed
+    task (or that none was recorded), and the **Dependencies** list with each
+    task's title and current status — an id with no matching task is marked
+    **Missing task**. A task without stored timestamps says **Not started** /
+    **Not finished** instead of inventing a time. These facts do not add any
+    task-writing control to the page.
 - Each `projects_dispatch` call in the coordinator conversation renders as a
   clickable task card: title, read-only status pill, relative time and a
   resolved chip. Clicking it opens that task's detail view (switching projects
@@ -260,6 +273,23 @@ install, an upgrade or a removal: they live in `$DSH_HOME/projects/<projectId>/`
   plugin never admits a worker the Host would reject: the ninth task is refused
   in the plugin with `Concurrency limit reached (8/8 workers running)`.
 
+**Pausing dispatch** is a per-project switch in the same **Threads** section.
+When `paused` is true, `projects_dispatch` refuses to start a fresh worker or
+continue a task, and says to resume dispatch first; tasks already running are
+not interrupted and their worktrees are not removed. The setting is available
+through `projects_update` as well. The coordinator can still add and update
+tasks, and archival or permanent deletion keep their own rules. This is not a
+global pause across projects and has no notification or reporting policy.
+
+**Task dependencies** are stored as `dependsOn` (task ids, up to 20) and can
+only be set when the task is added, through `projects_add_task`'s `depends_on`.
+The Host tools do not expose editing the list on an existing task. At dispatch,
+every dependency must be `resolved` (accepted by the human); a dependency still
+`review` or `queued` does not count, and the refusal names each blocker and its
+status. An unknown id, a self-dependency or a dependency cycle is an error and
+no worker starts. The page shows the list read-only in task details; it offers
+no control to create or change dependencies.
+
 ## Data and limits
 
 - Data lives on this machine under `$DSH_HOME/projects/<projectId>/`:
@@ -272,6 +302,11 @@ install, an upgrade or a removal: they live in `$DSH_HOME/projects/<projectId>/`
   - `memory/archive/` — whole topic files moved out by auto-compaction. They are
     never injected into a prompt, but remain readable with `projects_memory`
     (`action: "read"`) and are listed after the live index by `action: "index"`.
+    The page's **Shared memory** list shows them separately as **Archived**
+    files; opening one allows **Restore file** (or `projects_memory` with
+    `action: "restore"`). A restored file moves back into the live memory and
+    index. If several archived files share a logical name, pass the disambiguating
+    `fileName`; restoring over a live file of that name is refused with 409.
 
   Deleting the plugin does not delete any of it.
   Frontmatter written with either LF or CRLF line endings is read the same way;
@@ -352,6 +387,13 @@ install, an upgrade or a removal: they live in `$DSH_HOME/projects/<projectId>/`
   mismatch, so nothing is silently dropped; a single-flight guard and the
   project write lock keep compaction from interleaving with other mutations.
   Turn it off per project with `autoCompact: false` to keep the memory append-only.
+  **Restoring does not start a compaction itself.** If the restored file pushes
+  the live total over `memoryBudget`, the restore response reports
+  `overBudget: true` and the page says so; with `autoCompact` on, the next
+  memory write or append triggers compaction and the older restored file may be
+  archived again. With `autoCompact: false` it stays live over budget and no
+  automatic compaction runs; re-enable the setting and the next memory write
+  starts the usual over-budget check. Archived files remain whole and are never split.
 - **Per-task git worktree isolation** (opt-in, off by default): the project
   setting `worktreeIsolation` — a boolean, settable with `projects_update` —
   gives every task its own checkout at `<workspace>/.worktrees/<taskId>` on
@@ -367,14 +409,17 @@ install, an upgrade or a removal: they live in `$DSH_HOME/projects/<projectId>/`
   cleanup keeps the project and can be retried). When the workspace is not
   a git repository (or is missing), isolation degrades instead of failing: the
   worker runs in the shared workspace and the task records why in
-  `worktreeDegraded` / `worktreeNote`.
+  `worktreeDegraded` / `worktreeNote`. **Pausing dispatch does not trigger any
+  of that worktree cleanup**: running workers keep their checkouts and branches,
+  and resuming dispatch finds them still in place.
 - Workers are in-process subagents. Unloading the plugin aborts pending dispatch
   and continuation hand-offs (and cancels further settlement writes); a turn the
   subagent service has already accepted may keep running until the process exits.
-  There is no cloud execution in this version, and three planned features are
-  still missing: **scheduled or event-triggered runs**, a **global pause /
-  reporting policy**, and an **output library** (task outputs and workspace files
-  collected on the page).
+  There is no cloud execution in this version. Project-level **pause dispatch**
+  exists now, but three planned features are still missing: **scheduled or
+  event-triggered runs**, a **global pause / reporting policy** (a pause across
+  projects plus notification frequency), and an **output library** (task outputs
+  and workspace files collected on the page).
 - Project instructions are capped at 16000 characters; each task output keeps
   the last 4000 characters of the worker's final message. Task briefs are capped
   at 8000 characters: appending a paragraph that would exceed the cap (or is

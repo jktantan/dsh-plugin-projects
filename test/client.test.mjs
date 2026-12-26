@@ -238,7 +238,7 @@ test('declares the client packages whose slots it occupies', () => {
   assert.equal(manifest.dsh.client.platform, 'web')
 })
 
-test('keeps the scoped package identity while showing an unscoped plugin title', () => {
+test('keeps the scoped package identity while showing the localized plugin title', () => {
   const manifest = JSON.parse(
     readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
   )
@@ -246,10 +246,11 @@ test('keeps the scoped package identity while showing an unscoped plugin title',
   const zh = JSON.parse(readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'))
 
   // DSH resolves and installs the scoped package, but the Plugins page reads
-  // its visible title from meta.title in the exported locale files.
+  // its visible title from meta.title in the exported locale files: the short
+  // localized label, not the scoped module identity.
   assert.equal(manifest.name, '@jktantan/dsh-plugin-projects')
-  assert.equal(en.meta.title, 'dsh-plugin-projects')
-  assert.equal(zh.meta.title, 'dsh-plugin-projects')
+  assert.equal(en.meta.title, 'Projects')
+  assert.equal(zh.meta.title, '项目')
   assert.equal(manifest.exports['./locale/*.json'], './locale/*.json')
 })
 
@@ -1639,6 +1640,77 @@ test('the detail head keeps its state controls and drops the open-in-session and
   assert.equal(page.byClass('pj-actions', backHead).length, 1)
 })
 
+test('the task detail shows timings, the failure reason and read-only dependencies', async (t) => {
+  const started = Date.UTC(2026, 5, 15, 12, 0, 0)
+  const project = {
+    ...SAMPLE_PROJECT,
+    tasks: [
+      {
+        id: 't1',
+        title: '准备材料',
+        brief: '先准备',
+        output: '',
+        status: 'resolved',
+        startedAt: started,
+        finishedAt: started + 1_000,
+      },
+      {
+        id: 't2',
+        title: '写测试',
+        brief: '写一个测试',
+        output: '',
+        status: 'failed',
+        startedAt: started + 2_000,
+        finishedAt: started + 92_000,
+        stopReason: 'worker_timeout',
+        dependsOn: ['t1', 'missing'],
+      },
+    ],
+  }
+  const page = await mountPage({
+    projects: [project],
+    detail: { project, memory: SAMPLE_MEMORY },
+    viewport: 1200,
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byClass('pj-task-row')[0])
+  await page.settle()
+  const head = page.byClass('pj-exec-head')[0]
+  const facts = page.byClass('pj-detail-facts', head)[0]
+  assert.ok(facts, 'the detail header carries the execution facts')
+  const text = page.textOf(facts)
+  assert.match(text, /开始时间: .*2026/)
+  assert.match(text, /结束时间: .*2026/)
+  assert.match(text, /运行耗时: 1m 30s/)
+  assert.match(text, /失败原因:\s*worker_timeout/)
+  assert.match(text, /依赖任务:\s*准备材料 · 已解决/)
+  assert.match(text, /missing · 任务不存在/)
+  assert.equal(page.byTag('button', facts).length, 0, 'the facts and dependencies stay read-only')
+})
+
+test('missing task timestamps and failure reasons are shown as not recorded', async (t) => {
+  const project = {
+    ...SAMPLE_PROJECT,
+    tasks: [{ id: 't1', title: '旧任务', brief: '', output: '', status: 'failed' }],
+  }
+  const page = await mountPage({
+    projects: [project],
+    detail: { project, memory: SAMPLE_MEMORY },
+    viewport: 1200,
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byClass('pj-task-row')[0])
+  await page.settle()
+  const head = page.byClass('pj-exec-head')[0]
+  const text = page.textOf(page.byClass('pj-detail-facts', head)[0])
+  assert.match(text, /开始时间: 尚未开始/)
+  assert.match(text, /结束时间: 尚未结束/)
+  assert.doesNotMatch(text, /运行耗时:/)
+  assert.match(text, /失败原因:\s*未记录/)
+  assert.match(text, /依赖任务:\s*无/)
+})
 test('the detail page never repeats the brief and has one scroll source', () => {
   const source = readFileSync(new URL('../client/index.js', import.meta.url), 'utf8')
 
@@ -2158,6 +2230,7 @@ function createPageHarness({
   detail = null,
   viewport = 0,
   memoryBodies = null,
+  memoryRestore = null,
   deleteFailure = null,
   deleteCleanupWarning = null,
   extraDetails = null,
@@ -2303,6 +2376,55 @@ function createPageHarness({
     const method = (init && init.method) || 'GET'
     const body = init && typeof init.body === 'string' ? JSON.parse(init.body) : undefined
     requests.push({ method, path, body, headers: init && init.headers })
+    // Restoring one archived file is its own POST: the Host moves the file
+    // back into the live list without running auto-compaction.
+    const restoreRoute = /^\/projects\/([^/]+)\/memory\/([^/]+)\/restore$/.exec(path)
+    if (restoreRoute) {
+      const board = routes[`/projects/${restoreRoute[1]}`]
+      const name = decodeURIComponent(restoreRoute[2])
+      if (method !== 'POST') return { ok: false, status: 405, json: async () => ({ error: 'method_not_allowed' }) }
+      if (!board || !board.memory) return notFound()
+      const archivedFiles = board.memory.archivedFiles || []
+      const archived = archivedFiles.find((file) => file.fileName === name)
+        || archivedFiles.find((file) => decodeURIComponent(file.name) === name)
+      if (!archived) return notFound('memory_file_not_found')
+      const fileName = archived.fileName || archived.name
+      const files = board.memory.files || []
+      if (files.some((file) => file.name === archived.name || file.fileName === fileName)) {
+        return { ok: false, status: 409, json: async () => ({ error: 'memory_file_exists' }) }
+      }
+      const restored = {
+        name: archived.name,
+        fileName,
+        description: archived.description,
+        type: archived.type,
+        modified: archived.modified,
+        size: archived.size,
+        stale: false,
+      }
+      const body = bodies[fileName] || bodies[archived.name]
+      if (body) bodies[archived.name] = { ...body, ...restored, archived: false, text: body.text || '' }
+      delete bodies[fileName]
+      files.push(restored)
+      const total = files.reduce((sum, file) => sum + (file.size || 0), 0)
+      board.memory = {
+        ...board.memory,
+        files,
+        archivedFiles: archivedFiles.filter((file) => file !== archived),
+        total,
+      }
+      const autoCompact = !memoryRestore || memoryRestore.autoCompact !== false
+      return reply({
+        restored: true,
+        name: restored.name,
+        fileName,
+        count: files.length,
+        total,
+        budget: board.memory.budget,
+        autoCompact,
+        overBudget: total > board.memory.budget,
+      })
+    }
     // The memory's single-file routes: one body per GET, one file per POST or
     // DELETE. `name` is required on the save route, as the Host requires it.
     const memoryRoute = /^\/projects\/([^/]+)\/memory(?:\/([^/]+))?$/.exec(path)
@@ -2615,14 +2737,14 @@ test('the settings panel is a nav rail with one group in the options column', as
   assert.equal(page.textOf(page.byClass('pj-section-title', deletion)[0]), '删除项目')
   assert.equal(page.byText('永久删除项目…', deletion).length, 1, 'permanent deletion closes the group')
 
-  // The threads section owns four fields, in this order: the concurrency cap,
-  // the model, the effort, and the per-task worktree switch. The cap is no
-  // longer a neighbour of the folder.
+  // The threads section owns five fields, in this order: the concurrency cap,
+  // the model, the effort, the dispatch pause switch, and the per-task
+  // worktree switch. The cap is no longer a neighbour of the folder.
   const threadsSection = sections[3]
   assert.equal(page.textOf(page.byClass('pj-section-title', threadsSection)[0]), '线程')
   assert.deepEqual(
     page.byClass('pj-label', threadsSection).map((node) => page.textOf(node)),
-    ['并发', '模型', '思考程度', '每任务独立 worktree'],
+    ['并发', '模型', '思考程度', '暂停派发', '每任务独立 worktree'],
   )
   assert.equal(page.byLabel('模型', threadsSection).length, 1)
   assert.equal(page.byLabel('思考程度', threadsSection).length, 1)
@@ -2880,9 +3002,10 @@ test('deleting a memory file arms the preview and only the second press deletes'
   assert.equal(page.textOf(page.byClass('pj-notice')[0]), '记忆文件已删除。')
 })
 
-test('an archived memory file is marked in its preview and read-only', async (t) => {
+test('archived memory files are listed separately and can be restored from the preview', async (t) => {
   const archivedFile = {
     name: 'legacy-notes',
+    fileName: 'legacy-notes-archive-1',
     description: '旧结论',
     type: 'reference',
     modified: '2026-11-15T00:00:00.000Z',
@@ -2894,14 +3017,10 @@ test('an archived memory file is marked in its preview and read-only', async (t)
     projects: [{ ...SAMPLE_PROJECT }],
     detail: {
       project: SAMPLE_PROJECT,
-      memory: {
-        files: [...SAMPLE_MEMORY.files, archivedFile],
-        total: SAMPLE_MEMORY.total + archivedFile.size,
-        budget: 64000,
-      },
+      memory: { ...SAMPLE_MEMORY, archivedFiles: [archivedFile] },
     },
     memoryBodies: {
-      'legacy-notes': { ...archivedFile, text: '旧结论正文', archived: true },
+      [archivedFile.fileName]: { ...archivedFile, text: '旧结论正文' },
     },
   })
   t.after(() => page.unmount())
@@ -2909,20 +3028,37 @@ test('an archived memory file is marked in its preview and read-only', async (t)
   page.click(page.byLabel('设置')[0])
   page.click(page.byClass('pj-settings-nav-cell')[1])
   const options = () => page.byClass('pj-settings-options')[0]
-  const row = page.byClass('pj-memory-row', options())[2]
-  assert.equal(page.textOf(page.byClass('pj-memory-row-title', row)[0]), 'legacy-notes')
-  // The list only browses: the archived marker is the preview's job now.
-  assert.doesNotMatch(page.textOf(row), /已归档/)
+  const archive = page.byClass('pj-memory-archive', options())[0]
+  assert.ok(archive, 'archived files get their own section')
+  const archivedRow = page.byClass('pj-memory-row', archive)[0]
+  assert.equal(page.textOf(page.byClass('pj-memory-row-title', archivedRow)[0]), archivedFile.fileName)
+  assert.match(page.textOf(archivedRow), /已归档/)
+  assert.equal(page.byClass('pj-memory-row', archive).length, 1)
 
-  // It still reads: the preview says where it went and shows its body.
-  page.click(page.byClass('pj-memory-open', row)[0])
+  page.click(page.byClass('pj-memory-open', archivedRow)[0])
   await page.settle()
+  assert.ok(
+    page.requests.some((entry) => entry.method === 'GET' && entry.path === `/projects/p1/memory/${archivedFile.fileName}`),
+    'the preview fetches the archived copy by its unique fileName',
+  )
   const preview = page.byClass('pj-modal-dialog')[1]
   assert.match(page.textOf(preview), /已归档/)
-  assert.match(page.textOf(preview), /memory\/archive\//)
+  assert.match(page.textOf(preview), /请先把文件恢复到活动记忆/)
   assert.match(page.textOf(page.byClass('pj-memory-body', preview)[0]), /旧结论正文/)
   assert.equal(page.byLabel('编辑文件 legacy-notes', preview)[0].props.disabled, true)
   assert.equal(page.byLabel('删除文件 legacy-notes', preview)[0].props.disabled, true)
+
+  page.click(page.byLabel(`恢复文件 ${archivedFile.fileName}`, preview)[0])
+  await page.settle()
+  const restore = page.requests.filter((entry) => entry.method === 'POST' && entry.path.endsWith('/restore'))
+  assert.deepEqual(restore.map((entry) => entry.path), [`/projects/p1/memory/${archivedFile.fileName}/restore`])
+  assert.deepEqual(restore[0].body, {})
+  assert.equal(page.byClass('pj-modal-dialog').length, 1, 'the preview closes after restoring')
+  assert.equal(page.byClass('pj-memory-archive', options()).length, 0, 'the archive section disappears')
+  const liveRows = page.byClass('pj-memory-row', options())
+  assert.equal(liveRows.length, 4)
+  assert.equal(page.textOf(page.byClass('pj-memory-row-title', liveRows[3])[0]), 'legacy-notes')
+  assert.equal(page.textOf(page.byClass('pj-notice')[0]), '记忆文件已恢复。')
 })
 
 test('a file the Host reports as archived is read-only in its preview', async (t) => {
@@ -2947,11 +3083,63 @@ test('a file the Host reports as archived is read-only in its preview', async (t
   await page.settle()
   const preview = page.byClass('pj-modal-dialog')[1]
   assert.match(page.textOf(preview), /已归档/, 'the fetched body marks the preview')
-  assert.match(page.textOf(preview), /memory\/archive\//)
+  assert.match(page.textOf(preview), /请先把文件恢复到活动记忆/)
+  assert.ok(page.byLabel('恢复文件 known-pitfalls', preview)[0])
   assert.equal(page.byLabel('编辑文件 known-pitfalls', preview)[0].props.disabled, true)
   assert.equal(page.byLabel('删除文件 known-pitfalls', preview)[0].props.disabled, true)
 })
 
+test('a restore over budget explains whether auto-compaction can archive the file again', async (t) => {
+  for (const autoCompact of [true, false]) {
+    const archivedFile = {
+      name: `legacy-notes-${autoCompact ? 'on' : 'off'}`,
+      fileName: `legacy-notes-archive-${autoCompact ? 'on' : 'off'}`,
+      description: '旧结论',
+      type: 'reference',
+      modified: '2026-11-15T00:00:00.000Z',
+      size: 5,
+      stale: false,
+      archived: true,
+    }
+    const page = await mountPage({
+      projects: [{ ...SAMPLE_PROJECT }],
+      detail: {
+        project: SAMPLE_PROJECT,
+        memory: {
+          ...SAMPLE_MEMORY,
+          budget: SAMPLE_MEMORY.total,
+          archivedFiles: [archivedFile],
+        },
+      },
+      memoryBodies: {
+        [archivedFile.fileName]: { ...archivedFile, text: '旧结论正文' },
+      },
+      memoryRestore: { autoCompact },
+    })
+    try {
+      page.click(page.byLabel('设置')[0])
+      page.click(page.byClass('pj-settings-nav-cell')[1])
+      const options = () => page.byClass('pj-settings-options')[0]
+      const row = page.byClass('pj-memory-row', page.byClass('pj-memory-archive', options())[0])[0]
+      page.click(page.byClass('pj-memory-open', row)[0])
+      await page.settle()
+      const preview = page.byClass('pj-modal-dialog')[1]
+      page.click(page.byLabel(`恢复文件 ${archivedFile.fileName}`, preview)[0])
+      await page.settle()
+      const notice = page.textOf(page.byClass('pj-notice')[0])
+      assert.match(notice, /^记忆文件已恢复。/)
+      assert.match(notice, /恢复后共享记忆超出预算/)
+      assert.match(notice, autoCompact ? /自动压缩已开启/ : /自动压缩已关闭/)
+      assert.equal(
+        page.byClass('pj-notice')[0].props.title,
+        undefined,
+        'the warning is visible notice text, not only a hover title',
+      )
+    } finally {
+      page.unmount()
+    }
+  }
+})
 test('a long memory only grows the memory group, never the general group', async (t) => {
   // Forty files: the list alone would fill the dialog if it leaked into the
   // general group.
@@ -3850,7 +4038,7 @@ test('the worktree switch saves through the project PATCH and echoes the stored 
     .byClass('pj-section', options())
     .find((node) => page.textOf(node).startsWith('线程'))
   assert.ok(threadsSection, 'the general group still has its threads section')
-  assert.equal(page.byClass('pj-switch', threadsSection).length, 1)
+  assert.equal(page.byClass('pj-switch', threadsSection).length, 2, 'pause and worktree both own a switch')
   // The hint names both preconditions the Host enforces before it creates
   // anything: a git repository, and an ignored .worktrees/ pool.
   const hint = page
@@ -3876,6 +4064,57 @@ test('the worktree switch saves through the project PATCH and echoes the stored 
   assert.equal(toggle().props['aria-checked'], 'false')
 })
 
+test('the pause switch writes the paused setting and marks both the header and the list', async (t) => {
+  const page = await mountPage({
+    projects: [{ ...SAMPLE_PROJECT }],
+    detail: { project: SAMPLE_PROJECT, memory: SAMPLE_MEMORY },
+  })
+  t.after(() => page.unmount())
+
+  page.click(page.byLabel('设置')[0])
+  const options = () => page.byClass('pj-settings-options')[0]
+  const toggle = () => page.byLabel('暂停派发', options())[0]
+  assert.ok(toggle(), 'the threads section carries the dispatch pause switch')
+  assert.equal(toggle().props.role, 'switch')
+  assert.equal(toggle().props['aria-checked'], 'false', 'off until the Host says otherwise')
+  assert.equal(page.byClass('pj-switch-thumb', toggle()).length, 1)
+  const hint = page
+    .byClass('pj-hint', options())
+    .find((node) => page.textOf(node).includes('不会被中断'))
+  assert.ok(hint, 'the switch says running workers are left alone')
+  assert.match(page.textOf(hint), /worktree 也不会被清理/)
+
+  page.click(toggle())
+  await page.settle()
+  const on = page.requests.find((entry) => entry.method === 'PATCH' && entry.path === '/projects/p1')
+  assert.ok(on, 'the switch writes through the project PATCH route')
+  assert.deepEqual(on.body, { paused: true }, 'a boolean, not a string')
+  assert.equal(toggle().props['aria-checked'], 'true', 'the switch echoes the stored value')
+  assert.equal(
+    page.textOf(page.byClass('pj-main-title')[0]).endsWith('已暂停'),
+    true,
+    'the page header marks the paused project',
+  )
+
+  page.click(toggle())
+  await page.settle()
+  const off = page.requests.filter((entry) => entry.method === 'PATCH').at(-1)
+  assert.deepEqual(off.body, { paused: false })
+  assert.equal(toggle().props['aria-checked'], 'false')
+  assert.equal(page.textOf(page.byClass('pj-main-title')[0]).endsWith('已暂停'), false)
+})
+
+test('a paused project is marked in its header and in the project list', async (t) => {
+  const project = { ...SAMPLE_PROJECT, paused: true }
+  const page = await mountPage({
+    projects: [project],
+    detail: { project, memory: SAMPLE_MEMORY },
+  })
+  t.after(() => page.unmount())
+
+  assert.equal(page.textOf(page.byClass('pj-main-title')[0]), `${project.name}已暂停`)
+  assert.match(page.textOf(page.byClass('pj-list-meta')[0]), / · 已暂停$/)
+})
 test('a task with a worktree leads its card chips with the branch', async (t) => {
   const project = {
     ...SAMPLE_PROJECT,

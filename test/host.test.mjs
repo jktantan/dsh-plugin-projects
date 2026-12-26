@@ -1368,6 +1368,44 @@ test('dispatch rejects a dependency cycle, not just a self-reference', async () 
   assert.equal(activations.length, before)
 })
 
+test('pause refuses new dispatches but leaves running workers untouched until resume', async () => {
+  const projectId = await newProject('Paused dispatch', { concurrency: 2 })
+  const first = await call('projects_add_task', { project_id: projectId, title: 'Already running' })
+  const firstId = first.match(/t-[0-9a-f]{8}/)[0]
+  const second = await call('projects_add_task', { project_id: projectId, title: 'Waits for resume' })
+  const secondId = second.match(/t-[0-9a-f]{8}/)[0]
+  const before = activations.length
+  assert.match(await call('projects_dispatch', { project_id: projectId, task_id: firstId }), /Dispatched task/)
+  assert.equal(activations.length, before + 1)
+
+  const paused = await request('PATCH', `/projects-api/projects/${projectId}`, { paused: true })
+  assert.equal(paused.status, 200)
+  assert.equal(paused.body.project.paused, true)
+  assert.equal(paused.body.worktrees, undefined, 'pausing is not archiving and reports no worktree cleanup')
+  // A pause only gates new dispatches: the already accepted turn and its task
+  // stay running, and the refused task never queues a second activation.
+  const running = await boardTask(projectId, firstId)
+  assert.equal(running.status, 'running')
+  assert.equal(running.finishedAt, undefined)
+  const refused = await call('projects_dispatch', { project_id: projectId, task_id: secondId })
+  assert.match(refused, /is paused\. Resume dispatch before starting new tasks; workers already running are not interrupted\./)
+  assert.equal(activations.length, before + 1)
+  assert.equal((await boardTask(projectId, secondId)).status, 'queued')
+  assert.equal((await boardTask(projectId, firstId)).status, 'running')
+  assert.match(await call('projects_list', {}), new RegExp(`${projectId}.* paused`))
+  assert.match(await call('projects_get', { project_id: projectId }), /PAUSED \(no new dispatches\)/)
+
+  const resumed = await call('projects_update', { project_id: projectId, paused: false })
+  assert.match(resumed, /paused=off/)
+  assert.match(await call('projects_dispatch', { project_id: projectId, task_id: secondId }), /Dispatched task/)
+  assert.equal(activations.length, before + 2)
+
+  // Only a JSON boolean may change the gate; a truthy string is ignored.
+  const stringlyPaused = await request('PATCH', `/projects-api/projects/${projectId}`, { paused: 'true' })
+  assert.equal(stringlyPaused.status, 200)
+  assert.equal(stringlyPaused.body.project.paused, false)
+})
+
 // ---------------------------------------------------------------------------
 // Worker reasoning effort. Efforts are provider-owned opaque ids (the LLM layer
 // brands them `ReasoningEffortId` but has no global enum), so the host stores a
@@ -2903,6 +2941,185 @@ test('an archived file is still readable, and the index says so', async () => {
   )
 })
 
+test('archived memory files are listed for the page and can be restored', async () => {
+  const projectId = await newProject('Restore memory', { memoryBudget: 4_000, autoCompact: false })
+  await writeMemoryFixtures(projectId, memoryFileFixtures(6, 1_000))
+  assert.equal((await plugin.compactMemory(projectId)).archived, 4)
+
+  const detail = await request('GET', `/projects-api/projects/${projectId}`)
+  assert.equal(detail.status, 200)
+  assert.equal(detail.body.memory.files.length, 2)
+  assert.equal(detail.body.memory.archivedFiles.length, 4)
+  assert.ok(detail.body.memory.files.every((file) => typeof file.fileName === 'string' && file.fileName.length > 0))
+  const oldest = detail.body.memory.archivedFiles.find((file) => file.name === 's1-durable-fact')
+  assert.ok(oldest)
+  assert.equal(oldest.archived, true)
+  assert.equal(oldest.fileName, 's1-durable-fact')
+
+  // The page opens an archived file by its on-disk name so duplicate archived
+  // topics remain distinguishable; the body still reports that it is archived.
+  const archivedBody = await request(
+    'GET',
+    `/projects-api/projects/${projectId}/memory/${encodeURIComponent(oldest.fileName)}`,
+  )
+  assert.equal(archivedBody.status, 200)
+  assert.equal(archivedBody.body.archived, true)
+
+  const restored = await request(
+    'POST',
+    `/projects-api/projects/${projectId}/memory/${encodeURIComponent(oldest.fileName)}/restore`,
+    {},
+  )
+  assert.equal(restored.status, 200)
+  assert.equal(restored.body.restored, true)
+  assert.equal(restored.body.name, 's1-durable-fact')
+  assert.equal(restored.body.fileName, 's1-durable-fact')
+  assert.equal(restored.body.count, 3)
+  assert.equal(restored.body.total, 3_000)
+  assert.equal(restored.body.budget, 4_000)
+  assert.equal(restored.body.autoCompact, false)
+  assert.equal(restored.body.overBudget, false)
+  assert.equal((await liveMemoryNames(projectId)).includes('s1-durable-fact.md'), true)
+  assert.equal((await archiveNames(projectId)).length, 3)
+
+  const afterFirst = await request('GET', `/projects-api/projects/${projectId}`)
+  assert.equal(afterFirst.body.memory.files.length, 3)
+  assert.equal(afterFirst.body.memory.archivedFiles.length, 3)
+  assert.equal(afterFirst.body.memory.archivedFiles.some((file) => file.name === 's1-durable-fact'), false)
+  const liveRead = await request('GET', `/projects-api/projects/${projectId}/memory/s1-durable-fact`)
+  assert.equal(liveRead.status, 200)
+  assert.equal(liveRead.body.archived, false)
+
+  // The tool accepts a logical name when it identifies one archived file.
+  const next = afterFirst.body.memory.archivedFiles[0]
+  assert.ok(next)
+  const viaTool = await call('projects_memory', { project_id: projectId, action: 'restore', name: next.name })
+  assert.match(viaTool, new RegExp(`Restored archived memory file "${escapeRegExp(next.name)}"`))
+  assert.match(viaTool, /now has 4 file\(s\), 4000 characters \(budget 4000\)\./)
+  assert.doesNotMatch(viaTool, /over budget/)
+  assert.equal((await liveMemoryNames(projectId)).length, 4)
+  assert.equal((await archiveNames(projectId)).length, 2)
+})
+
+test('restoring past the memory budget waits for the next write to auto-compact', async () => {
+  const projectId = await newProject('Restore over budget', { memoryBudget: 4_000, autoCompact: false })
+  await writeMemoryFixtures(projectId, memoryFileFixtures(6, 1_000))
+  await call('projects_update', { project_id: projectId, autoCompact: true })
+  assert.equal((await plugin.compactMemory(projectId)).archived, 4)
+  const initial = await request('GET', `/projects-api/projects/${projectId}`)
+  const lastCompactionAt = initial.body.project.lastCompaction.at
+  assert.ok(lastCompactionAt > 0)
+  const archivedFiles = initial.body.memory.archivedFiles
+  assert.equal(archivedFiles.length, 4)
+
+  const restore = (file) => request(
+    'POST',
+    `/projects-api/projects/${projectId}/memory/${encodeURIComponent(file.fileName)}/restore`,
+    {},
+  )
+  const first = await restore(archivedFiles[0])
+  assert.equal(first.status, 200)
+  assert.equal(first.body.total, 3_000)
+  assert.equal(first.body.overBudget, false)
+  const second = await restore(archivedFiles[1])
+  assert.equal(second.status, 200)
+  assert.equal(second.body.total, 4_000)
+  assert.equal(second.body.overBudget, false, 'the budget is exceeded only above, not at, the limit')
+  const third = await restore(archivedFiles[2])
+  assert.equal(third.status, 200)
+  assert.equal(third.body.count, 5)
+  assert.equal(third.body.total, 5_000)
+  assert.equal(third.body.autoCompact, true)
+  assert.equal(third.body.overBudget, true)
+
+  // Restoring itself never compacts: the over-budget memory stays intact until
+  // a later write/append, as the page and tool notes tell the user.
+  const beforeWrite = await request('GET', `/projects-api/projects/${projectId}`)
+  assert.equal(beforeWrite.body.memory.files.length, 5)
+  assert.equal(beforeWrite.body.memory.archivedFiles.length, 1)
+  assert.equal(beforeWrite.body.memory.total, 5_000)
+  assert.equal(beforeWrite.body.project.lastCompaction.at, lastCompactionAt)
+
+  const appended = await call('projects_memory', {
+    project_id: projectId,
+    action: 'append',
+    name: 's6-durable-fact',
+    text: 'more',
+  })
+  assert.match(appended, /Auto-compacted the shared memory/)
+  const afterWrite = await request('GET', `/projects-api/projects/${projectId}`)
+  assert.equal(afterWrite.body.memory.files.length, 2)
+  assert.equal(afterWrite.body.memory.archivedFiles.length, 4)
+  assert.equal(
+    afterWrite.body.memory.archivedFiles.some((file) => file.name === first.body.name),
+    true,
+    'the older restored file can be archived again by the normal write-time rule',
+  )
+})
+
+test('restore resolves duplicate archived names by fileName and refuses live clashes', async () => {
+  const projectId = await newProject('Restore collisions', { memoryBudget: 4_000, autoCompact: false })
+  await writeMemoryFixtures(projectId, memoryFileFixtures(6, 1_000))
+  assert.equal((await plugin.compactMemory(projectId)).archived, 4)
+
+  // Simulate two archived copies of the same topic (the natural way this
+  // happens is restoring an old copy and compacting it again under a unique
+  // on-disk name). Both keep the same frontmatter name but differ by fileName.
+  const archiveDir = archiveDirOf(projectId)
+  const archivedFile = (await archiveNames(projectId)).find((name) => name.startsWith('s1-'))
+  assert.ok(archivedFile)
+  const raw = await readFile(join(archiveDir, archivedFile), 'utf8')
+  await writeFile(join(archiveDir, 's1-copy-a.md'), raw)
+  await writeFile(join(archiveDir, 's1-copy-b.md'), raw)
+  await rm(join(archiveDir, archivedFile))
+
+  const listed = await request('GET', `/projects-api/projects/${projectId}`)
+  const duplicates = listed.body.memory.archivedFiles.filter((file) => file.name === 's1-durable-fact')
+  assert.deepEqual(duplicates.map((file) => file.fileName).sort(), ['s1-copy-a', 's1-copy-b'])
+
+  const ambiguous = await request(
+    'POST',
+    `/projects-api/projects/${projectId}/memory/${encodeURIComponent('s1-durable-fact')}/restore`,
+    {},
+  )
+  assert.equal(ambiguous.status, 409)
+  assert.match(ambiguous.body.error, /Several archived memory files match/)
+  assert.match(ambiguous.body.error, /s1-copy-a/)
+  assert.match(ambiguous.body.error, /s1-copy-b/)
+  assert.equal((await liveMemoryNames(projectId)).length, 2)
+  assert.equal((await archiveNames(projectId)).length, 5)
+
+  // A unique fileName pins the exact copy, and it lands under the canonical
+  // live name so later edits and deletes touch this file rather than a sibling.
+  const restored = await request('POST', `/projects-api/projects/${projectId}/memory/s1-copy-a/restore`, {})
+  assert.equal(restored.status, 200)
+  assert.equal(restored.body.name, 's1-durable-fact')
+  assert.equal(restored.body.fileName, 's1-durable-fact')
+  assert.equal((await liveMemoryNames(projectId)).includes('s1-durable-fact.md'), true)
+  assert.equal((await liveMemoryNames(projectId)).includes('s1-copy-a.md'), false)
+  const live = await request('GET', `/projects-api/projects/${projectId}/memory/s1-durable-fact`)
+  assert.equal(live.status, 200)
+  assert.equal(live.body.fileName, 's1-durable-fact')
+  assert.equal(live.body.archived, false)
+
+  // The remaining archived copy still names the same live topic: restoring it
+  // must not overwrite or shadow the live file.
+  const clash = await request('POST', `/projects-api/projects/${projectId}/memory/s1-copy-b/restore`, {})
+  assert.equal(clash.status, 409)
+  assert.match(clash.body.error, /A live memory file already uses "s1-durable-fact"/)
+  assert.equal((await liveMemoryNames(projectId)).length, 3)
+  assert.equal((await archiveNames(projectId)).length, 4)
+
+  const missing = await request('POST', `/projects-api/projects/${projectId}/memory/s9-nope/restore`, {})
+  assert.equal(missing.status, 404)
+  assert.match(missing.body.error, /No archived memory file matches/)
+  assert.equal((await archiveNames(projectId)).length, 4)
+  const index = await request('POST', `/projects-api/projects/${projectId}/memory/MEMORY/restore`, {})
+  assert.equal(index.status, 400)
+  const wrongMethod = await request('GET', `/projects-api/projects/${projectId}/memory/s1-copy-b/restore`)
+  assert.equal(wrongMethod.status, 405)
+})
+
 // ---------------------------------------------------------------------------
 // Deleting a task and the worker session behind it.
 //
@@ -3625,6 +3842,35 @@ test('an unignored .worktrees/ pool is refused instead of polluting the reposito
   assert.equal(await gitFails(repo, 'show-ref', '--verify', '--quiet', `refs/heads/task/${taskId}`), true)
   const task = await boardTask(projectId, taskId)
   assert.equal(task.status, 'queued')
+})
+
+test('pausing preserves a running task\'s worktree, branch and uncommitted files', async () => {
+  const repo = await makeGitRepo('wt-pause')
+  const projectId = await worktreeProject('Pause keeps worktrees', repo)
+  const taskId = await addBoardTask(projectId, 'Keep this checkout')
+  await call('projects_dispatch', { project_id: projectId, task_id: taskId })
+  const worktreePath = join(repo, '.worktrees', taskId)
+  await writeFile(join(worktreePath, 'in-progress.txt'), 'keep me\n')
+
+  const paused = await request('PATCH', `/projects-api/projects/${projectId}`, { paused: true })
+  assert.equal(paused.status, 200)
+  assert.equal(paused.body.project.paused, true)
+  assert.equal(paused.body.project.archived, false)
+  assert.equal(paused.body.worktrees, undefined, 'pause is not archive cleanup')
+  assert.equal((await stat(worktreePath)).isDirectory(), true)
+  assert.equal(await exists(join(worktreePath, 'in-progress.txt')), true)
+  assert.equal(await gitFails(repo, 'show-ref', '--verify', '--quiet', `refs/heads/task/${taskId}`), false)
+  const running = await boardTask(projectId, taskId)
+  assert.equal(running.status, 'running')
+  assert.equal(running.worktreePath, worktreePath)
+  assert.equal(running.branch, `task/${taskId}`)
+
+  // Resume and dispatch another task: isolation still works after the pause.
+  assert.match(await call('projects_update', { project_id: projectId, paused: false }), /paused=off/)
+  const secondId = await addBoardTask(projectId, 'After resume')
+  assert.match(await call('projects_dispatch', { project_id: projectId, task_id: secondId }), /Dispatched task/)
+  assert.equal((await stat(join(repo, '.worktrees', secondId))).isDirectory(), true)
+  assert.equal(await exists(join(worktreePath, 'in-progress.txt')), true)
 })
 
 test('a failed worktree creation leaves the task queued and no artifacts behind', async () => {
